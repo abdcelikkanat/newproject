@@ -1,6 +1,8 @@
 import os
+import itertools
 import subprocess
 import tempfile
+import multiprocessing
 
 
 # TIGRFAM profiles of 107 bacterial single-copy marker genes, taken from SemiBin2 (MIT license)
@@ -34,9 +36,10 @@ def run_prodigal(contigs: dict, output_faa_path: str, num_process: int = 1):
             with open(fasta_path, "w") as f:
                 for contig_name in chunk:
                     f.write(f">{contig_name}\n{contigs[contig_name]}\n")
-            # -p meta: gene prediction for the metagenomic sequences, -q: quiet mode, -o: the gene coordinates (unused)
+            # -p meta: gene prediction for the metagenomic sequences, -q: quiet mode, -m: do not build genes across
+            # runs of N (as SemiBin2 does), -o: the gene coordinates (unused)
             processes.append(subprocess.Popen(
-                ["prodigal", "-i", fasta_path, "-a", faa_path, "-p", "meta", "-q", "-o", os.devnull], 
+                ["prodigal", "-i", fasta_path, "-a", faa_path, "-p", "meta", "-q", "-m", "-o", os.devnull],
                 stderr=subprocess.PIPE, universal_newlines=True
             ))
             faa_paths.append(faa_path)
@@ -52,6 +55,102 @@ def run_prodigal(contigs: dict, output_faa_path: str, num_process: int = 1):
             for faa_path in faa_paths:
                 with open(faa_path) as f:
                     output_file.write(f.read())
+
+# The fast-naive ORF finder, SemiBin2's default (SemiBin/naive_orffinder.py, MIT license): an ORF runs from a start codon
+# to the next in-frame stop codon, is longer than 90 bp and has only A, C, G and T. ORFs cut by the start or the end of
+# the contig are kept as well.
+_START_CODONS, _STOP_CODONS = ("ATG", "GTG", "TTG"), ("TAA", "TAG", "TGA")
+_MIN_ORF_LEN = 90
+_COMPLEMENT = str.maketrans("ATGC", "TACG")
+_CODON2AA = {
+    a + b + c: aa for (a, b, c), aa in zip(
+        itertools.product("TCAG", repeat=3), "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
+    )
+}
+
+
+def _is_acgt(seq: str):
+    return set(seq) <= set("ACGT")
+
+
+def _find_orfs_forward(seq: str):
+    """
+    Find the ORFs on the forward strand of an upper-case sequence, as (start, end) positions
+    """
+    # The start position of the open ORF in each frame (-1: none). ORFs cut by the start of the sequence are open from
+    # the beginning.
+    orf_start = [0, 1, 2]
+    orfs = []
+    positions = sorted(
+        i for codon in _START_CODONS + _STOP_CODONS for i in _find_all(seq, codon)
+    )
+    for i in positions:
+        frame, codon = i % 3, seq[i:i + 3]
+        if codon in _START_CODONS and orf_start[frame] == -1:
+            orf_start[frame] = i
+        if codon in _STOP_CODONS and orf_start[frame] != -1:
+            if i - orf_start[frame] > _MIN_ORF_LEN and _is_acgt(seq[orf_start[frame]:i + 3]):
+                orfs.append((orf_start[frame], i + 3))
+            orf_start[frame] = -1
+    # The ORFs cut by the end of the sequence
+    for frame in range(3):
+        start = orf_start[frame]
+        if start != -1 and len(seq) - start > _MIN_ORF_LEN and _is_acgt(seq[start:]):
+            orfs.append((start, len(seq) - (len(seq) - frame) % 3))
+
+    return orfs
+
+
+def _find_all(seq: str, pattern: str):
+    """
+    Return all (possibly overlapping) positions of a pattern in a sequence
+    """
+    positions, i = [], seq.find(pattern)
+    while i >= 0:
+        positions.append(i)
+        i = seq.find(pattern, i + 1)
+    return positions
+
+
+def _naive_orfs_fasta(name_seq: tuple):
+    """
+    Return the protein sequences of the ORFs of a contig on both strands in fasta format, named as
+    "<contig name>_<ORF index>" like prodigal does
+    """
+    name, seq = name_seq
+    seq = seq.upper()
+    seq_rc = seq[::-1].translate(_COMPLEMENT)
+    orfs = [(start, end, False) for start, end in _find_orfs_forward(seq)]
+    # The ORFs on the reverse strand, in forward strand coordinates and in the forward strand order
+    orfs += [(len(seq) - end, len(seq) - start, True) for start, end in _find_orfs_forward(seq_rc)][::-1]
+
+    records = []
+    for i, (start, end, is_rc) in enumerate(orfs):
+        orf_seq = seq[start:end].translate(_COMPLEMENT)[::-1] if is_rc else seq[start:end]
+        protein = "".join(_CODON2AA.get(orf_seq[j:j + 3], "X") for j in range(0, len(orf_seq), 3))
+        records.append(f">{name}_{i} {start}-{end} {'-1' if is_rc else '+1'}\n{protein}\n")
+
+    return "".join(records)
+
+
+def run_naive_orf_finder(contigs: dict, output_faa_path: str, num_process: int = 1):
+    """
+    Predict the ORFs of the contigs with the fast-naive ORF finder of SemiBin2
+    Arguments:
+        contigs: A dictionary mapping the contig names to their sequences
+        output_faa_path: Output file path for the protein sequences of the ORFs
+        num_process: Number of processes (at most 24, as in SemiBin2)
+    """
+    with open(output_faa_path, "w") as output_file:
+        if num_process == 1:
+            for name_seq in contigs.items():
+                output_file.write(_naive_orfs_fasta(name_seq))
+        else:
+            context = multiprocessing.get_context("spawn")
+            with context.Pool(processes=min(num_process, 24)) as pool:
+                for records in pool.imap(_naive_orfs_fasta, contigs.items(), chunksize=8):
+                    output_file.write(records)
+
 
 def run_hmmsearch(faa_path: str, output_domtblout_path: str, num_process: int = 1, hmm_path: str = MARKER_HMM_PATH):
     """
@@ -98,13 +197,14 @@ def parse_hmmsearch(domtblout_path: str, min_coverage: float = 0.4):
 
     return contig2markers
 
-def get_contig_markers(contigs: dict, output_dir: str, num_process: int = -1):
+def get_contig_markers(contigs: dict, output_dir: str, num_process: int = -1, orf_finder: str = "fast-naive"):
     """
     Find the single-copy marker genes on each contig
     Arguments:
         contigs: A dictionary mapping the contig names to their sequences
         output_dir: Output directory for the predicted protein sequences and the hmmsearch hits
-        num_process: Number of processes used by prodigal and hmmsearch
+        num_process: Number of processes used by the ORF finder and hmmsearch
+        orf_finder: 'fast-naive' (SemiBin2's default) or 'prodigal'
     Returns:
         A dictionary mapping the contig names to the set of marker genes found on them
     """
@@ -112,7 +212,12 @@ def get_contig_markers(contigs: dict, output_dir: str, num_process: int = -1):
         num_process = os.cpu_count()
 
     faa_path, domtblout_path = os.path.join(output_dir, "genes.faa"), os.path.join(output_dir, "markers.domtblout")
-    run_prodigal(contigs=contigs, output_faa_path=faa_path, num_process=num_process)
+    if orf_finder == "fast-naive":
+        run_naive_orf_finder(contigs=contigs, output_faa_path=faa_path, num_process=num_process)
+    elif orf_finder == "prodigal":
+        run_prodigal(contigs=contigs, output_faa_path=faa_path, num_process=num_process)
+    else:
+        raise ValueError(f"Unknown ORF finder: {orf_finder}")
     run_hmmsearch(faa_path=faa_path, output_domtblout_path=domtblout_path, num_process=num_process)
 
     return parse_hmmsearch(domtblout_path=domtblout_path)

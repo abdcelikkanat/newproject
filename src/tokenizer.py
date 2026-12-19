@@ -38,15 +38,23 @@ class KmerTokenizer:
     def get_kmers_num(self):
         return self.__kmers_num
 
-    def encode(self, seq:str, normalized:bool=True):
-
+    def encode(self, seq:str, normalized:bool=True, pseudocount:float=0.):
+        """
+        Count the k-mers of a sequence. k-mers with non-standard nucleotides are skipped, as in SemiBin2.
+        Arguments:
+            seq: An upper-case DNA sequence
+            normalized: Divide the counts by their sum
+            pseudocount: Value added to every count before normalizing
+        """
         # TODO: Decide how to handle the non-standard nucleotides
         kmer2id = [
             self.__kmer2id[seq[i:i + self.__k]] for i in range(len(seq) - self.__k + 1)
             if seq[i:i + self.__k] in self.__kmer2id
         ]
 
-        kmer_feature = np.bincount(kmer2id, minlength=self.__kmers_num)
+        kmer_feature = np.bincount(np.asarray(kmer2id, dtype=np.int64), minlength=self.__kmers_num)
+        if pseudocount:
+            kmer_feature = kmer_feature + pseudocount
 
         if normalized:
             kmer_feature = kmer_feature / kmer_feature.sum()

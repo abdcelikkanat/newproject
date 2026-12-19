@@ -4,7 +4,7 @@ import argparse
 import numpy as np
 import pandas as pd
 import torch
-from src.model import Model
+from src.model import load_model
 from src.tokenizer import KmerTokenizer
 from sklearn.cluster import DBSCAN
 from sklearn.neighbors import kneighbors_graph, sort_graph_by_row_values
@@ -31,14 +31,31 @@ if __name__ == "__main__":
     parser.add_argument(
         '--output_dir', type=str, help='Output directory', required=True
     )
+    # The next four arguments default to the settings the model was trained with, which are saved in the model file.
+    # Giving them overrides the saved settings.
     parser.add_argument(
-        '--k', type=int, default=4, help='k value'
+        '--k', type=int, default=None, help='k value (default: the one used in training)'
     )
     parser.add_argument(
-        '--kmer_counting_method', type=str, default="uncanonical", help='The approach to design k-mer features'
+        '--kmer_counting_method', type=str, default=None, choices=["canonical", "uncanonical"],
+        help='The approach to design k-mer features (default: the one used in training)'
     )
     parser.add_argument(
-        '--min_contig_len', type=int, default=1000, help='Length of minimum contig length'
+        '--min_contig_len', type=int, default=None,
+        help="Contigs shorter than this are not binned. By default, it is chosen as in SemiBin2 (see --ratio)"
+    )
+    parser.add_argument(
+        '--ratio', type=float, default=0.05,
+        help="Used if --min_contig_len is not given: if the contigs of 1000-2500 bp make up less than this fraction "
+             "of the assembly, the minimum contig length is 1000 bp, otherwise 2500 bp (SemiBin2's --ratio)"
+    )
+    parser.add_argument(
+        '--kmer_pseudocount', type=float, default=None,
+        help="Value added to every k-mer count before normalizing (default: the one used in training)"
+    )
+    parser.add_argument(
+        '--orf_finder', type=str, default="fast-naive", choices=["fast-naive", "prodigal"],
+        help="ORF finder used to find the marker genes (SemiBin2's default: fast-naive)"
     )
     parser.add_argument(
         '--edge_len', type=int, default=75, help='Edge length to trim contigs while computing coverage'
@@ -53,7 +70,9 @@ if __name__ == "__main__":
         '--bin_total_min_len', type=int, default=200_000, help='Total minimum length of bin'
     )
     parser.add_argument(
-        '--loss_name', type=str, default="mahalanobis", help='Loss function (l2, bern_hinge_squared, mahalanobis)'
+        '--distance', type=str, default=None, choices=["l2", "mahalanobis"],
+        help="Distance to cluster the contigs with: 'mahalanobis' uses the mean and covariance encoders, 'l2' only the "
+             "mean encoder (default: 'mahalanobis' if the covariance encoder was trained, 'l2' otherwise)"
     )
 
     args = parser.parse_args()
@@ -62,10 +81,18 @@ if __name__ == "__main__":
     contig_file_path = args.contig_file_path
     bam_file_path = args.bam_file_path
     output_dir = args.output_dir
-    k = args.k
-    kmer_counting_method = args.kmer_counting_method
     # Constraints
-    min_contig_len = args.min_contig_len  # SemiBin2 default; contigs shorter than this are not binned
+    min_contig_len = args.min_contig_len
+    if min_contig_len is None:
+        # SemiBin2's minimum contig length (SemiBin/utils.py:load_fasta): 1000 bp, or 2500 bp if the contigs of
+        # 1000-2500 bp make up at least 'ratio' of the assembly
+        total_len, len_1000_2500 = 0, 0
+        for _, seq in read_fasta_file(fasta_file_path=contig_file_path):
+            total_len += len(seq)
+            if 1000 <= len(seq) <= 2500:
+                len_1000_2500 += len(seq)
+        min_contig_len = 1000 if len_1000_2500 / total_len < args.ratio else 2500
+    print(f"+ Minimum contig length: {min_contig_len} bp")
     edge_len = args.edge_len
     # DBSCAN parameters
     dbscan_max_neighbors = args.dbscan_max_neighbors
@@ -79,10 +106,29 @@ if __name__ == "__main__":
 
     # Load the model
     print(f"+ Loading model from {model_path}")
-    kwargs, model_state_dict = torch.load(model_path, map_location=torch.device("cpu"))
-    model = Model(**kwargs)
-    model.load_state_dict(model_state_dict)
+    model, training_settings = load_model(model_path)
     model.eval()
+
+    # Use the settings the model was trained with, unless they are given. The models saved before the settings were
+    # recorded fall back to the previous defaults of this script.
+    print(f"+ Settings")
+    previous_defaults = {'k': 4, 'kmer_counting_method': 'uncanonical', 'kmer_pseudocount': 1e-5, 'distance': 'mahalanobis'}
+    settings = dict()
+    for name, previous_default in previous_defaults.items():
+        given, saved = getattr(args, name), training_settings.get(name)
+        if given is not None:
+            settings[name] = given
+            if saved is not None and given != saved:
+                print(f"\t- Warning: the model was trained with {name}={saved}, but --{name} {given} overrides it.")
+        elif saved is not None:
+            settings[name] = saved
+        else:
+            settings[name] = previous_default
+            print(f"\t- Warning: the model file does not record {name}, so {previous_default} is assumed "
+                  f"(give --{name} to change it).")
+        print(f"\t- {name}: {settings[name]}")
+    k, kmer_counting_method = settings['k'], settings['kmer_counting_method']
+    kmer_pseudocount, distance = settings['kmer_pseudocount'], settings['distance']
 
     # Define the tokenizer
     print(f"+ Defining tokenizer (counting method={kmer_counting_method})")
@@ -102,14 +148,16 @@ if __name__ == "__main__":
             contig_names.append(contig_name)
             contig_lens.append(len(seq))
             contig_seqs[contig_name] = seq
-            kmer_feature = torch.from_numpy(tokenizer.encode(seq)).to(torch.float).unsqueeze(0)
+            kmer_feature = torch.from_numpy(
+                tokenizer.encode(seq, pseudocount=kmer_pseudocount)
+            ).to(torch.float).unsqueeze(0)
             emb = model.forward(kmer_feature)
-            contig_embs.append(torch.cat(emb, dim=1) if args.loss_name == "mahalanobis" else emb[0])
+            contig_embs.append(torch.cat(emb, dim=1) if distance == "mahalanobis" else emb[0])
 
     contig_embs = torch.cat(contig_embs, dim=0)
     contig_lens = np.asarray(contig_lens)
     # Construct a pandas data frame for the embeddings
-    if args.loss_name == "mahalanobis":
+    if distance == "mahalanobis":
         _columns = [f"{name}_dim_{d}" for name in ["mean", "cov"] for d in range(contig_embs.shape[1]//2)]
     else:
         _columns = [f"dim_{d}" for d in range(contig_embs.shape[1])]
@@ -122,8 +170,14 @@ if __name__ == "__main__":
     bam_contig_names, contig_depth_means, contig_depth_vars = compute_coverage(
         bam_file_path=bam_file_path, edge_len=edge_len
     )
+    # As SemiBin2, add 1e-5 to the coverage values, so that the contigs with zero coverage are binned as well
+    # (SemiBin/generate_coverage.py), and clip them before the log (SemiBin/long_read_cluster.py)
     depth_df = pd.DataFrame(
-        data={"mean": np.log(contig_depth_means), "var": np.log(contig_depth_vars)}, index=bam_contig_names
+        data={
+            "mean": np.log(np.clip(np.asarray(contig_depth_means) + 1e-5, 1e-6, None)),
+            "var": np.log(np.clip(np.asarray(contig_depth_vars) + 1e-5, 1e-6, None)),
+        },
+        index=bam_contig_names
     )
     print(f"\t- Done in {time.time() - init_time} seconds.")
 
@@ -136,20 +190,6 @@ if __name__ == "__main__":
     missing = contig_embs_df.index.difference(embs.index)
     if len(missing):
         raise ValueError(f"{len(missing)} contigs have no coverage information!")
-
-    # Filter out the contigs with zero coverage
-    # (the mean coverage is already log-transformed, so zero coverage appears as -inf)
-    zero_cov_mask = np.isneginf(embs["mean"].to_numpy())
-    if zero_cov_mask.all():
-        raise ValueError("All contigs have zero coverage!")
-    if zero_cov_mask.any():
-        print(f"\t- {zero_cov_mask.sum()} contigs with zero coverage are filtered out.")
-        for contig_name in embs.index[zero_cov_mask]:
-            del contig_seqs[contig_name]
-        embs = embs[~zero_cov_mask]
-        contig_embs_df = contig_embs_df[~zero_cov_mask]
-        contig_lens = contig_lens[~zero_cov_mask]
-        contig_names = embs.index.tolist()
     print(f"\t- Done in {time.time() - init_time} seconds.")
 
     # Build the clustering features
@@ -160,7 +200,7 @@ if __name__ == "__main__":
 
     # Build a sparse k-nearest neighbor distance graph so that DBSCAN does not need the full distance matrix
     print(f"\t- kNN distance graph is being constructed.")
-    if args.loss_name == "mahalanobis":
+    if distance == "mahalanobis":
 
         def custom_metric(x, y):
 
@@ -172,7 +212,8 @@ if __name__ == "__main__":
             return np.sqrt(((x_mean - y_mean) ** 2 / (x_cov + y_cov)).sum())
 
 
-        # Swap column 0 and column 2 in-place
+        # Reorder the columns as [mean embedding, log coverage, covariance embedding, 1]: custom_metric splits each
+        # row in half, so the log coverage gets the variance 1
         _dim = (clustering_features.shape[1] -1 ) // 2
         emb_new = np.hstack((
             np.hstack(( clustering_features[:, :_dim], clustering_features[:, [-1]])),
@@ -208,7 +249,9 @@ if __name__ == "__main__":
     # Find the single-copy marker genes on each contig
     print(f"\t- Getting the single-copy marker genes.")
     init_time = time.time()
-    contig2markers = markers.get_contig_markers(contigs=contig_seqs, output_dir=output_dir, num_process=-1)
+    contig2markers = markers.get_contig_markers(
+        contigs=contig_seqs, output_dir=output_dir, num_process=-1, orf_finder=args.orf_finder
+    )
     contig_markers = [contig2markers.get(contig_name, set()) for contig_name in contig_names]
     print(f"\t\t- {sum(len(m) > 0 for m in contig_markers)} contigs have at least one marker gene")
     print(f"\t\t- Done in {time.time() - init_time} seconds.")
