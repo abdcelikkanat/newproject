@@ -5,7 +5,7 @@ import argparse
 from torch import device
 from functools import partial
 from torch.utils.tensorboard import SummaryWriter
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, BatchSampler, RandomSampler
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data.distributed import DistributedSampler
 from src.utils import set_seed
@@ -316,7 +316,7 @@ def train(
 
         # Set the epoch for the sampler
         if distributed:
-            data_loader.sampler.set_epoch(current_epoch)
+            data_loader.sampler.sampler.set_epoch(current_epoch)
 
         # For the second half of the training, we will also train the std weights if the strategy is "sequential"
         if (current_epoch + 1) > epoch_num * (1. / 2) and include_cov == False and strategy == "sequential":
@@ -414,13 +414,14 @@ def main_worker(
         torch.cuda.set_device(device)
         torch.distributed.init_process_group(backend='nccl', rank=device, world_size=world_size)
 
-    # Define a DataLoader that iterates through batches of data.
+    # Define a DataLoader that iterates through batches of data. Each batch is fetched with one call of
+    # PairDataset.__getitem__ with the list of its pair indices, instead of one call per pair: the batches are the same
+    # as with DataLoader(batch_size=batch_size, shuffle=True), which builds the same samplers internally.
+    pair_sampler = DistributedSampler(training_dataset) if distributed else RandomSampler(training_dataset)
     training_loader = DataLoader(
-        training_dataset, batch_size=batch_size, num_workers=workers_num, pin_memory=True,
-        sampler=DistributedSampler(training_dataset) if distributed else None,
-        shuffle=False if distributed else True,
+        training_dataset, batch_size=None, num_workers=workers_num, pin_memory=True,
         # SemiBin2 drops the last incomplete batch
-        drop_last=drop_last_batch,
+        sampler=BatchSampler(pair_sampler, batch_size=batch_size, drop_last=drop_last_batch),
     )
 
     ### Define the model
@@ -559,7 +560,7 @@ if __name__ == "__main__":
         '--device', type=str, default='cpu', help='Device to use (cpu, mps or gpu)'
     )
     parser.add_argument(
-        '--workers', type=int, default=2, help='Number of data loading workers'
+        '--workers', type=int, default=0, help='Number of data loading workers'
     )
     parser.add_argument(
         '--log_dir', type=str, default="", help='Path directory to save the log file'

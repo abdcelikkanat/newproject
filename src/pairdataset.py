@@ -207,12 +207,13 @@ class PairDataset(Dataset):
 
     def __getitem__(self, idx):
         """
-        Return a pair of k-mer features and its label
+        Return a pair of k-mer features and its label, or a batch of them
         Arguments:
-            idx: Index of the pair. The positive pairs come first, then the negative pairs.
+            idx: Index of the pair, or a list of B indices for a batch. The positive pairs come first, then the
+                negative pairs.
         Returns:
-            The k-mer features of the first and the second sequence, each a tensor of shape 1 x D, and the label of
-            the pair (1: positive, 0: negative)
+            The k-mer features of the first and the second sequence, each a tensor of shape 1 x D (B x D for a batch),
+            and the label of the pair (1: positive, 0: negative), a tensor of shape B for a batch
         """
         return torch.index_select(self.__input_features, dim=0, index=self.__indices[0, idx]), torch.index_select(self.__input_features, dim=0, index=self.__indices[1, idx]), self.__labels[idx]
 
