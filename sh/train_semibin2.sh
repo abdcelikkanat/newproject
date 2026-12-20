@@ -78,5 +78,4 @@ echo "Minimum contig length: $min_contig_len bp"
     --batch_size 2048 \
     --drop_last_batch 1 \
     --lr 0.001 \
-    --lr_decay 0.9 \
-    --workers 0
+    --lr_decay 0.9

@@ -400,7 +400,7 @@ def train(
 def main_worker(
         device, world_size, distributed:bool, training_dataset: PairDataset, output_path: str, checkpoint: str,
         out_dim: int, strategy: str, lr:float, epoch_num:int, batch_size:int, loss_name: str, loss_threshold:float,
-        workers_num: int, save_every: int, log_dir:str, seed: int, num_layers: int = 1, hidden_dim: int = 512,
+        save_every: int, log_dir:str, seed: int, num_layers: int = 1, hidden_dim: int = 512,
         activation: str = "sigmoid", lr_decay: float = 1.0, drop_last_batch: bool = False, training_settings: dict = None,
 ):
     ### Initialize the device
@@ -419,7 +419,7 @@ def main_worker(
     # as with DataLoader(batch_size=batch_size, shuffle=True), which builds the same samplers internally.
     pair_sampler = DistributedSampler(training_dataset) if distributed else RandomSampler(training_dataset)
     training_loader = DataLoader(
-        training_dataset, batch_size=None, num_workers=workers_num, pin_memory=True,
+        training_dataset, batch_size=None, pin_memory=True,
         # SemiBin2 drops the last incomplete batch
         sampler=BatchSampler(pair_sampler, batch_size=batch_size, drop_last=drop_last_batch),
     )
@@ -560,9 +560,6 @@ if __name__ == "__main__":
         '--device', type=str, default='cpu', help='Device to use (cpu, mps or gpu)'
     )
     parser.add_argument(
-        '--workers', type=int, default=0, help='Number of data loading workers'
-    )
-    parser.add_argument(
         '--log_dir', type=str, default="", help='Path directory to save the log file'
     )
     parser.add_argument(
@@ -612,7 +609,6 @@ if __name__ == "__main__":
     else:
         print(f"\t- No distributed training")
         print(f"\t- Device: {device}")
-    print(f"\t- Number of data loading workers: {args.workers}")
     print(f"\t- Seed value: {args.seed}")
     print(f"\t- Output model name: {os.path.basename(args.output)}")
 
@@ -633,7 +629,7 @@ if __name__ == "__main__":
     # Define the arguments for the main worker function
     arguments = (
         world_size, args.distributed, training_dataset, args.output, args.checkpoint, args.out_dim, args.strategy,
-        args.lr, args.epoch, args.batch_size, args.loss_name, args.loss_threshold, args.workers, args.save_every,
+        args.lr, args.epoch, args.batch_size, args.loss_name, args.loss_threshold, args.save_every,
         args.log_dir, args.seed, args.num_layers, args.hidden_dim, args.activation, args.lr_decay, bool(args.drop_last_batch),
         training_settings,
     )
