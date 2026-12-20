@@ -71,6 +71,14 @@ class TestKmerTokenizer(unittest.TestCase):
         # A sequence without any valid k-mer gives a uniform profile instead of a division by zero
         np.testing.assert_allclose(tokenizer.encode("NNNNNN", pseudocount=1e-5), np.full(136, 1 / 136))
 
+    def test_uncertaingen_kmer_order(self):
+
+        # UncertainGen numbers all of the k-mers in the order of itertools.product("ACGT")
+        tokenizer = KmerTokenizer(k=4, counting_method="uncanonical")
+
+        for kmer_id, kmer in enumerate(map("".join, itertools.product("ACGT", repeat=4))):
+            self.assertEqual(np.argmax(tokenizer.encode(kmer, normalized=False)), kmer_id, kmer)
+
     def test_semibin2_kmer_order(self):
 
         # SemiBin2 numbers the canonical k-mers in the order of itertools.product("ATGC"), skipping reverse complements

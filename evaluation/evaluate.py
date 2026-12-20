@@ -11,102 +11,24 @@ from sklearn.neighbors import kneighbors_graph, sort_graph_by_row_values
 from src.utils import read_fasta_file, compute_coverage
 from evaluation import markers
 from evaluation import bin_selection
+from evaluation import species_binning
 
 
 
 
 
-if __name__ == "__main__":
-
-    parser = argparse.ArgumentParser(description='Evaluation')
-    parser.add_argument(
-        '--model_path', type=str, help='Model file path', required=True
-    )
-    parser.add_argument(
-        '--contig_file_path', type=str, help='Contig file path', required=True,
-    )
-    parser.add_argument(
-        '--bam_file_path', type=str, help="Bam file path", required=True,
-    )
-    parser.add_argument(
-        '--output_dir', type=str, help='Output directory', required=True
-    )
-    # The next four arguments default to the settings the model was trained with, which are saved in the model file.
-    # Giving them overrides the saved settings.
-    parser.add_argument(
-        '--k', type=int, default=None, help='k value (default: the one used in training)'
-    )
-    parser.add_argument(
-        '--kmer_counting_method', type=str, default=None, choices=["canonical", "uncanonical"],
-        help='The approach to design k-mer features (default: the one used in training)'
-    )
-    parser.add_argument(
-        '--min_contig_len', type=int, default=None,
-        help="Contigs shorter than this are not binned. By default, it is chosen as in SemiBin2 (see --ratio)"
-    )
-    parser.add_argument(
-        '--ratio', type=float, default=0.05,
-        help="Used if --min_contig_len is not given: if the contigs of 1000-2500 bp make up less than this fraction "
-             "of the assembly, the minimum contig length is 1000 bp, otherwise 2500 bp (SemiBin2's --ratio)"
-    )
-    parser.add_argument(
-        '--kmer_pseudocount', type=float, default=None,
-        help="Value added to every k-mer count before normalizing (default: the one used in training)"
-    )
-    parser.add_argument(
-        '--orf_finder', type=str, default="fast-naive", choices=["fast-naive", "prodigal"],
-        help="ORF finder used to find the marker genes (SemiBin2's default: fast-naive)"
-    )
-    parser.add_argument(
-        '--edge_len', type=int, default=75, help='Edge length to trim contigs while computing coverage'
-    )
-    parser.add_argument(
-        '--dbscan_max_neighbors', type=int, default=200, help='Maximum number of neighbors to use for DBSCAN'
-    )
-    parser.add_argument(
-        '--dbscan_min_samples', type=int, default=5, help='Minimum number of samples to use for DBSCAN'
-    )
-    parser.add_argument(
-        '--bin_total_min_len', type=int, default=200_000, help='Total minimum length of bin'
-    )
-    parser.add_argument(
-        '--distance', type=str, default=None, choices=["l2", "mahalanobis"],
-        help="Distance to cluster the contigs with: 'mahalanobis' uses the mean and covariance encoders, 'l2' only the "
-             "mean encoder (default: 'mahalanobis' if the covariance encoder was trained, 'l2' otherwise)"
-    )
-
-    args = parser.parse_args()
-
-    model_path = args.model_path
-    contig_file_path = args.contig_file_path
-    bam_file_path = args.bam_file_path
-    output_dir = args.output_dir
-    # Constraints
-    min_contig_len = args.min_contig_len
-    if min_contig_len is None:
-        # SemiBin2's minimum contig length (SemiBin/utils.py:load_fasta): 1000 bp, or 2500 bp if the contigs of
-        # 1000-2500 bp make up at least 'ratio' of the assembly
-        total_len, len_1000_2500 = 0, 0
-        for _, seq in read_fasta_file(fasta_file_path=contig_file_path):
-            total_len += len(seq)
-            if 1000 <= len(seq) <= 2500:
-                len_1000_2500 += len(seq)
-        min_contig_len = 1000 if len_1000_2500 / total_len < args.ratio else 2500
-    print(f"+ Minimum contig length: {min_contig_len} bp")
-    edge_len = args.edge_len
-    # DBSCAN parameters
-    dbscan_max_neighbors = args.dbscan_max_neighbors
-    dbscan_min_samples = args.dbscan_min_samples
-    dbscan_eps_values = [0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55]
-    # Bin selection parameters
-    bin_total_min_len = args.bin_total_min_len
-
-    # If the output directory doesn't exist, create it
-    os.makedirs(output_dir, exist_ok=True)
-
+def load_model_and_tokenizer(args):
+    """
+    Load the model, and resolve the settings it was trained with: the ones given on the command line win, the
+    saved ones are used otherwise, and the models saved before the settings were recorded fall back to the
+    previous defaults of this script.
+    Returns:
+        The model, a KmerTokenizer built from its settings, and the settings ('k', 'kmer_counting_method',
+        'kmer_pseudocount' and 'distance')
+    """
     # Load the model
-    print(f"+ Loading model from {model_path}")
-    model, training_settings = load_model(model_path)
+    print(f"+ Loading model from {args.model_path}")
+    model, training_settings = load_model(args.model_path)
     model.eval()
 
     # Use the settings the model was trained with, unless they are given. The models saved before the settings were
@@ -133,6 +55,41 @@ if __name__ == "__main__":
     # Define the tokenizer
     print(f"+ Defining tokenizer (counting method={kmer_counting_method})")
     tokenizer = KmerTokenizer(k=k, counting_method=kmer_counting_method)
+
+
+    return model, tokenizer, settings
+
+
+def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance):
+    """
+    SemiBin2's long read binning of the contigs of an assembly: embed the contigs, cluster them together with
+    their coverage, and select the bins using the single-copy marker genes (see the README).
+    """
+    contig_file_path = args.contig_file_path
+    bam_file_path = args.bam_file_path
+    output_dir = args.output_dir
+    # Constraints
+    min_contig_len = args.min_contig_len
+    if min_contig_len is None:
+        # SemiBin2's minimum contig length (SemiBin/utils.py:load_fasta): 1000 bp, or 2500 bp if the contigs of
+        # 1000-2500 bp make up at least 'ratio' of the assembly
+        total_len, len_1000_2500 = 0, 0
+        for _, seq in read_fasta_file(fasta_file_path=contig_file_path):
+            total_len += len(seq)
+            if 1000 <= len(seq) <= 2500:
+                len_1000_2500 += len(seq)
+        min_contig_len = 1000 if len_1000_2500 / total_len < args.ratio else 2500
+    print(f"+ Minimum contig length: {min_contig_len} bp")
+    edge_len = args.edge_len
+    # DBSCAN parameters
+    dbscan_max_neighbors = args.dbscan_max_neighbors
+    dbscan_min_samples = args.dbscan_min_samples
+    dbscan_eps_values = [0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55]
+    # Bin selection parameters
+    bin_total_min_len = args.bin_total_min_len
+
+    # If the output directory doesn't exist, create it
+    os.makedirs(output_dir, exist_ok=True)
 
     # Get the contig names and embeddings
     print(f"+ Reading the input fasta file and getting the embeddings of contigs.")
@@ -279,3 +236,131 @@ if __name__ == "__main__":
                     bin_file.write(f">{contig_names[i]}\n{contig_seqs[contig_names[i]]}\n")
                     contig_bins_file.write(f"{contig_names[i]}\tbin_{bin_id}\n")
     print(f"\t- Done in {time.time() - init_time} seconds.")
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(description='Evaluation')
+    parser.add_argument(
+        '--task', type=str, default="long-read", choices=["long-read", "dnaberts"],
+        help="What to bin: 'long-read' bins the contigs of an assembly into genomes, as SemiBin2's long read binning "
+             "does, and 'dnaberts' bins the sequences of the DNABERT-S benchmark data into species, as UncertainGen's "
+             "evaluation does"
+    )
+    parser.add_argument(
+        '--model_path', type=str, help='Model file path', required=True
+    )
+    # The arguments of the 'long-read' task
+    parser.add_argument(
+        '--contig_file_path', type=str, default=None, help="Contig file path ('long-read')",
+    )
+    parser.add_argument(
+        '--bam_file_path', type=str, default=None, help="Bam file path ('long-read')",
+    )
+    parser.add_argument(
+        '--output_dir', type=str, default=None, help="Output directory ('long-read')"
+    )
+    # The arguments of the 'dnaberts' task
+    parser.add_argument(
+        '--data_dir', type=str, default=None,
+        help="Directory of the DNABERT-S data, with one folder per species ('dnaberts')"
+    )
+    parser.add_argument(
+        '--species', type=str, default="reference,plant,marine",
+        help="Comma separated species folders to evaluate ('dnaberts')"
+    )
+    parser.add_argument(
+        '--sample_ids', type=str, default="5,6",
+        help="Comma separated samples of each species to evaluate ('dnaberts')"
+    )
+    parser.add_argument(
+        '--output', type=str, default=None, help="File the results are appended to ('dnaberts')"
+    )
+    parser.add_argument(
+        '--chunk_size', type=int, default=100,
+        help="Number of rows of a similarity matrix computed at a time ('dnaberts')"
+    )
+    parser.add_argument(
+        '--filter_strategy', type=str, default="", choices=["", "before", "after"],
+        help="Leave the sequences the model is least certain about out 'before' or 'after' the clustering, the "
+             "filtering experiment of the UncertainGen paper ('': keep all of them) ('dnaberts')"
+    )
+    parser.add_argument(
+        '--filter_ratio', type=float, default=0.,
+        help="The fraction of the sequences --filter_strategy leaves out (0: keep all of them) ('dnaberts')"
+    )
+    parser.add_argument(
+        '--confusion_matrix_path', type=str, default="",
+        help="If given, the confusion matrix and the labels of each sample are saved with this path as prefix "
+             "('dnaberts')"
+    )
+    # The next four arguments default to the settings the model was trained with, which are saved in the model file.
+    # Giving them overrides the saved settings.
+    parser.add_argument(
+        '--k', type=int, default=None, help='k value (default: the one used in training)'
+    )
+    parser.add_argument(
+        '--kmer_counting_method', type=str, default=None, choices=["canonical", "uncanonical"],
+        help='The approach to design k-mer features (default: the one used in training)'
+    )
+    parser.add_argument(
+        '--min_contig_len', type=int, default=None,
+        help="Contigs shorter than this are not binned. By default, it is chosen as in SemiBin2 (see --ratio)"
+    )
+    parser.add_argument(
+        '--ratio', type=float, default=0.05,
+        help="Used if --min_contig_len is not given: if the contigs of 1000-2500 bp make up less than this fraction "
+             "of the assembly, the minimum contig length is 1000 bp, otherwise 2500 bp (SemiBin2's --ratio)"
+    )
+    parser.add_argument(
+        '--kmer_pseudocount', type=float, default=None,
+        help="Value added to every k-mer count before normalizing (default: the one used in training)"
+    )
+    parser.add_argument(
+        '--orf_finder', type=str, default="fast-naive", choices=["fast-naive", "prodigal"],
+        help="ORF finder used to find the marker genes (SemiBin2's default: fast-naive)"
+    )
+    parser.add_argument(
+        '--edge_len', type=int, default=75, help='Edge length to trim contigs while computing coverage'
+    )
+    parser.add_argument(
+        '--dbscan_max_neighbors', type=int, default=200, help='Maximum number of neighbors to use for DBSCAN'
+    )
+    parser.add_argument(
+        '--dbscan_min_samples', type=int, default=5, help='Minimum number of samples to use for DBSCAN'
+    )
+    parser.add_argument(
+        '--bin_total_min_len', type=int, default=200_000, help='Total minimum length of bin'
+    )
+    parser.add_argument(
+        '--distance', type=str, default=None, choices=["l2", "mahalanobis"],
+        help="Distance to cluster the contigs with: 'mahalanobis' uses the mean and covariance encoders, 'l2' only the "
+             "mean encoder (default: 'mahalanobis' if the covariance encoder was trained, 'l2' otherwise)"
+    )
+
+    args = parser.parse_args()
+
+    # Check that the arguments of the chosen task are given
+    required = {
+        "long-read": ["contig_file_path", "bam_file_path", "output_dir"],
+        "dnaberts": ["data_dir", "species", "sample_ids", "output"],
+    }[args.task]
+    missing = [name for name in required if getattr(args, name) in (None, "")]
+    if missing:
+        parser.error(f"--{', --'.join(missing)} must be given for the '{args.task}' task")
+
+    # Load the model and the settings it was trained with, which both tasks embed the sequences with
+    model, tokenizer, settings = load_model_and_tokenizer(args)
+
+    if args.task == "dnaberts":
+        species_binning.run(
+            model=model, tokenizer=tokenizer, data_dir=args.data_dir, species_list=args.species.split(","),
+            sample_ids=[int(sample_id) for sample_id in args.sample_ids.split(",")], output_path=args.output,
+            kmer_pseudocount=settings["kmer_pseudocount"], distance=settings["distance"],
+            chunk_size=args.chunk_size, filter_strategy=args.filter_strategy, filter_ratio=args.filter_ratio,
+            confusion_matrix_path=args.confusion_matrix_path,
+        )
+    else:
+        run_long_read_binning(
+            args, model=model, tokenizer=tokenizer, kmer_pseudocount=settings["kmer_pseudocount"],
+            distance=settings["distance"],
+        )

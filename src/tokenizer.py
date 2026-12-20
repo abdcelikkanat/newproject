@@ -3,20 +3,25 @@ import numpy as np
 from src.utils import read_fasta_file
 
 
-_LETTERS = ['A', 'T', 'G', 'C']
+# The order the k-mers are numbered in, which is the order of the feature columns. Each counting method follows the
+# implementation it reproduces, so that our features line up with theirs column by column, and a model they trained
+# can be used with our features: SemiBin2 numbers its canonical k-mers over A, T, G, C, and UncertainGen numbers all
+# of the k-mers over A, C, G, T (the KmerConverter of https://github.com/abdcelikkanat/uncertaingen). Which k-mer a
+# column holds does not matter for training a model from scratch, only for comparing with those implementations.
+_LETTERS = {'canonical': ['A', 'T', 'G', 'C'], 'uncanonical': ['A', 'C', 'G', 'T']}
 _BASE_COMPLEMENT = {'A': 'T', 'T': 'A', 'C': 'G', 'G': 'C'}
 
 class KmerTokenizer:
     def __init__(self, k, counting_method = "canonical"):
 
-        assert counting_method in ["canonical", "uncanonical"], "Invalid counting method!"
+        assert counting_method in _LETTERS, f"Invalid counting method: {counting_method}"
 
         # Define the letters, k-mer size, and the base complement
         self.__k = k
         # Define the k-mers
         self.__kmer2id = dict()
         kmers_num = 0
-        for kmer in itertools.product(_LETTERS, repeat=self.__k):
+        for kmer in itertools.product(_LETTERS[counting_method], repeat=self.__k):
             kmer = "".join(kmer)
             if kmer not in self.__kmer2id:
                 self.__kmer2id[kmer] = kmers_num

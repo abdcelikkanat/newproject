@@ -102,8 +102,35 @@ distance to bin with: Mahalanobis if the covariance encoder was trained, L2 othe
 Giving `--k`, `--kmer_counting_method`, `--kmer_pseudocount` or `--distance` overrides them, with a warning when the
 value differs from training.
 
+#### UncertainGen setup
+The defaults are already UncertainGen's, so reproducing the paper (arXiv:2509.26116) only needs the two training
+phases and the right input. `sh/train_uncertaingen.sh` runs both: the mean encoder for 50 epochs, then the covariance
+encoder for 25 more epochs starting from that checkpoint.
+```
+bash sh/train_uncertaingen.sh PAIRS.fasta MODEL_DIR SEED   # or: sbatch --partition=<name> sh/train_uncertaingen.sh ...
+```
+UncertainGen trains on the DNABERT-S pair file, where each line holds the two sequences of a positive pair, while our
+`PairDataset` reads a fasta file and splits each contig in half. `sh/sample_dnaberts_pairs.py` bridges the two: it
+samples the lines a seed would use and writes each pair as one contig, its two sequences one after the other, so that
+the training splits it back at the same position.
+```
+python sh/sample_dnaberts_pairs.py --input train_2m.csv --output_dir DIR --seeds 1,2,3,4,5 --max_seq_num 100000
+```
+The k-mer columns follow the implementation being reproduced: uncanonical counting numbers the k-mers over A,C,G,T
+as UncertainGen does, and canonical counting over A,T,G,C as SemiBin2 does. With the same seed, our training then
+builds the same pairs and the same features as UncertainGen, and reaches the same loss.
+
+`sh/reproduce_uncertaingen.sh` does all of it on a Slurm cluster: it samples the pairs, then trains and evaluates one
+model per seed. `sh/compare_uncertaingen.py` averages the results over the seeds and prints them next to the numbers
+published in the paper.
+
 ### Evaluation
-The evaluation script follows the long-read binning of SemiBin2 exactly: it combines the contig embeddings with the log
+The evaluation script bins either the contigs of an assembly into genomes (`--task long-read`, the default) or the
+sequences of the DNABERT-S benchmark into species (`--task dnaberts`). Both embed the sequences with the same model
+and the settings it was trained with; they differ in the data they read and in how they cluster.
+
+#### Long-read binning
+This follows the long-read binning of SemiBin2 exactly: it combines the contig embeddings with the log
 mean coverage, runs DBSCAN for several `eps` values, and greedily selects the bins using the single-copy marker genes,
 found with SemiBin2's default `fast-naive` ORF finder (`--orf_finder prodigal` for prodigal). As in SemiBin2, the
 minimum contig length is 1000 or 2500 bp depending on the assembly (`--min_contig_len` to set it), and the contigs with
@@ -122,6 +149,25 @@ have default values; add `--help` to list them.
 
 The output folder contains the selected bins (`bins/*.fa`), the bin of each contig (`contig_bins.tsv`) and the
 intermediate marker gene files.
+
+#### DNABERT-S species binning
+This follows UncertainGen's evaluation, which adapts DNABERT-S's `eval_binning.py`: the sequences of each sample are
+embedded and clustered into species with the modified k-medoid algorithm, which finds the number of clusters itself.
+The similarity threshold it needs is the 70th percentile of the similarities between the sequences of `clustering_0`
+and the center of their species. The clusters are then matched with the true species, and the number of species found
+at each F1 threshold is appended to the results file.
+```
+python -m evaluation.evaluate --task dnaberts \
+    --model_path MODEL_PATH \
+    --data_dir dataset/dnaberts_eval \
+    --species reference,plant,marine \
+    --sample_ids 5,6 \
+    --output results.txt
+```
+`--data_dir` holds one folder per species, each with `clustering_0.tsv` and `binning_<sample_id>.tsv`. The distance
+comes from the model as above: Mahalanobis (the means and the covariances) for a model whose covariance encoder was
+trained, L2 (only the means) otherwise. `--filter_strategy` and `--filter_ratio` run the filtering experiment of the
+paper, leaving the sequences with the largest covariance out before or after the clustering.
 
 The marker gene profiles in `evaluation/data/marker.hmm` (107 bacterial single-copy genes from TIGRFAM) are taken from
 [SemiBin2](https://github.com/BigDataBiology/SemiBin) (MIT license).
