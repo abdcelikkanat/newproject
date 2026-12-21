@@ -94,6 +94,72 @@ class TestKmerTokenizer(unittest.TestCase):
             self.assertEqual(np.argmax(tokenizer.encode(kmer, normalized=False)), kmer_id, kmer)
 
 
+class TestEncodeTokens(unittest.TestCase):
+    """
+    encode_tokens numbers the k-mers of a sequence without counting them, keeping their order and their offsets, which
+    is what the attention encoder reads (see notes/attention_model.tex)
+    """
+
+    def test_counting_the_tokens_gives_the_kmer_profile(self):
+        """
+        The k-mers encode_tokens returns must be the ones encode counts, so that the two readings of a sequence agree
+        """
+        sequence = "".join(np.random.default_rng(0).choice(list("ACGT"), 400))
+        for counting_method in ["canonical", "uncanonical"]:
+            for k in [3, 4, 5]:
+                tokenizer = KmerTokenizer(k=k, counting_method=counting_method)
+                tokens = tokenizer.encode_tokens(sequence)
+                counted = np.bincount(tokens, minlength=tokenizer.get_vocab_size())[:tokenizer.get_kmers_num()]
+
+                self.assertTrue(
+                    np.array_equal(counted, tokenizer.encode(sequence, normalized=False)),
+                    f"The tokens of a {counting_method} {k}-mer sequence do not count to its k-mer profile"
+                )
+
+    def test_one_token_per_offset(self):
+        """
+        Stride 1: a sequence of n bases gives n - k + 1 tokens, and token t is the k-mer starting at offset t
+        """
+        tokenizer = KmerTokenizer(k=4, counting_method="uncanonical")
+        sequence = "ACGTACGTACGT"
+        tokens = tokenizer.encode_tokens(sequence)
+
+        self.assertEqual(len(tokens), len(sequence) - 4 + 1)
+        for offset, token in enumerate(tokens):
+            expected = np.argmax(tokenizer.encode(sequence[offset:offset + 4], normalized=False))
+            self.assertEqual(token, expected, f"The token at offset {offset} is not the k-mer starting there")
+
+    def test_non_standard_bases_become_unk_without_shifting_the_offsets(self):
+        """
+        Unlike encode, which drops such a k-mer, encode_tokens replaces it by UNK: dropping it would splice two k-mers
+        that are not neighbours together and shift every offset after it
+        """
+        tokenizer = KmerTokenizer(k=4, counting_method="uncanonical")
+        sequence = "ACGTNACGTACGT"
+        tokens = tokenizer.encode_tokens(sequence)
+
+        self.assertEqual(len(tokens), len(sequence) - 4 + 1)
+        holding_n = [offset for offset in range(len(sequence) - 3) if "N" in sequence[offset:offset + 4]]
+        are_unk = [offset for offset, token in enumerate(tokens) if token == tokenizer.get_unk_token_id()]
+        self.assertEqual(are_unk, holding_n)
+
+        # The k-mers around them keep the ids they have on their own
+        self.assertEqual(tokens[0], np.argmax(tokenizer.encode("ACGT", normalized=False)))
+        self.assertEqual(tokens[5], np.argmax(tokenizer.encode("ACGT", normalized=False)))
+
+    def test_the_unk_token_is_outside_the_kmers(self):
+        for k in [3, 4]:
+            for counting_method in ["canonical", "uncanonical"]:
+                tokenizer = KmerTokenizer(k=k, counting_method=counting_method)
+                self.assertEqual(tokenizer.get_unk_token_id(), tokenizer.get_kmers_num())
+                self.assertEqual(tokenizer.get_vocab_size(), tokenizer.get_kmers_num() + 1)
+
+    def test_a_sequence_shorter_than_k(self):
+        tokenizer = KmerTokenizer(k=4, counting_method="uncanonical")
+        self.assertEqual(len(tokenizer.encode_tokens("ACG")), 0)
+        self.assertEqual(len(tokenizer.encode_tokens("")), 0)
+
+
 class TestSemiBin2Features(unittest.TestCase):
 
     def check_features(self, fasta_path, data_path, data_split_path, max_contigs=None):

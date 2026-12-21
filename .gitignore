@@ -173,3 +173,11 @@ results
 
 # Apptainer/Singularity images
 *.sif
+
+# LaTeX build files of notes/
+notes/*.aux
+notes/*.log
+notes/*.out
+notes/*.toc
+notes/*.pdf
+notes/*.synctex.gz

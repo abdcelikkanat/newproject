@@ -37,11 +37,36 @@ class KmerTokenizer:
         # Set the k-mer count
         self.__kmers_num = kmers_num
 
+        # Lookup tables for encode_tokens, which numbers the k-mers of a sequence without counting them.
+        # '__base2digit' maps a nucleotide to its index in _LETTERS (255: not a standard nucleotide), so that a k-mer
+        # read left to right is a base-4 number, and '__index_lut' maps that number to the k-mer id. The second table is
+        # the identity for the uncanonical method, and folds each k-mer onto its reverse complement for the canonical
+        # one.
+        self.__base2digit = np.full(256, 255, dtype=np.uint8)
+        for digit, letter in enumerate(_LETTERS[counting_method]):
+            self.__base2digit[ord(letter)] = digit
+        self.__index_lut = np.asarray(
+            [self.__kmer2id["".join(kmer)] for kmer in itertools.product(_LETTERS[counting_method], repeat=self.__k)],
+            dtype=np.int64,
+        )
+
     def get_k(self):
         return self.__k
 
     def get_kmers_num(self):
         return self.__kmers_num
+
+    def get_unk_token_id(self):
+        """
+        Return the id of the UNK token, the k-mers holding a non-standard nucleotide (see encode_tokens)
+        """
+        return self.__kmers_num
+
+    def get_vocab_size(self):
+        """
+        Return the number of token ids encode_tokens can return, i.e. the k-mers plus the UNK token
+        """
+        return self.__kmers_num + 1
 
     def encode(self, seq:str, normalized:bool=True, pseudocount:float=0.):
         """
@@ -65,6 +90,39 @@ class KmerTokenizer:
             kmer_feature = kmer_feature / kmer_feature.sum()
 
         return kmer_feature
+
+    def encode_tokens(self, seq:str):
+        """
+        Number the k-mers of a sequence with stride 1, keeping their order: token t is the k-mer starting at offset t,
+        so a sequence of n bases gives n - k + 1 tokens and two neighbouring tokens share k - 1 bases.
+
+        Unlike 'encode', which counts the k-mers and skips the ones holding a non-standard nucleotide, no token is
+        dropped here: such a k-mer becomes the UNK token (get_unk_token_id). Dropping it would splice two k-mers that
+        are not neighbours in the genome together and shift every offset after it, and the offsets between the tokens
+        are what the positional part of the attention encoder reads (see notes/attention_model.tex).
+        Arguments:
+            seq: An upper-case DNA sequence
+        Returns:
+            The token ids, an array of length max(len(seq) - k + 1, 0)
+        """
+        k, token_num = self.__k, len(seq) - self.__k + 1
+        if token_num <= 0:
+            return np.empty(0, dtype=np.int64)
+
+        # Read the sequence as the indices of its nucleotides in _LETTERS (255: not a standard nucleotide)
+        digits = self.__base2digit[np.frombuffer(seq.encode("ascii", "replace"), dtype=np.uint8)]
+
+        # Read every k-mer as a base-4 number, and mark the ones holding a non-standard nucleotide. Shifted slices of
+        # the sequence are used instead of a sliding window, so that only k arrays of the output length are built.
+        index = np.zeros(token_num, dtype=np.int64)
+        standard = np.ones(token_num, dtype=bool)
+        for offset in range(k):
+            window = digits[offset:offset + token_num]
+            standard &= window != 255
+            index = index * 4 + np.where(window == 255, 0, window)
+
+        # Map the base-4 numbers to the k-mer ids, and the k-mers with a non-standard nucleotide to the UNK token
+        return np.where(standard, self.__index_lut[index], self.get_unk_token_id())
 
     # def seq2kmer_feature(self, seq:list, normalized:bool=True):
     #

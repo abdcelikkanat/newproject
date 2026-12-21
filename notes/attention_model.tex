@@ -1,0 +1,500 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\title{An attention encoder with rotary positional embeddings\\
+for $k$-mer based contig representation}
+\author{Notes for the \texttt{attention} branch}
+\date{December 2026}
+
+\newcommand{\kmer}{$k$-mer}
+\newcommand{\kmers}{$k$-mers}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+These notes record the design of an attention based contig encoder that replaces the
+bag-of-\kmers{} multilayer perceptron of UncertainGen while keeping the model
+lightweight. The central question is how positional information should enter the model.
+We argue that absolute position in a contig carries no biological meaning, that the
+biologically meaningful quantity is the \emph{relative} offset between two \kmers{}, and
+that the dominant short-range structure in prokaryotic DNA is a three base periodicity
+induced by the genetic code. We then show that rotary positional embeddings (RoPE) in
+their standard parameterisation \emph{cannot represent} a period-three dependence, and
+give a one-parameter generalisation that can. Sections~\ref{sec:tokenisation}
+to~\ref{sec:inference} specify the tokenisation, architecture, window construction,
+training objective and inference procedure.
+\end{abstract}
+
+\tableofcontents
+
+\section{Scope and starting point}
+
+The current encoder maps a DNA fragment to a single vector in two steps. First
+\texttt{KmerTokenizer.encode} counts the \kmers{} of the fragment with stride one and
+normalises the counts, producing a vector $f \in \mathbb{R}^{4^k}$ (by default $k=4$, so
+$f$ has 256 entries). Second, a multilayer perceptron maps $f$ to the embedding. The
+positive pairs are the two halves of a contig and the negatives are random pairs, and the
+loss pulls positives together and pushes negatives apart.
+
+The step we want to change is the first one. The vector $f$ is a \emph{histogram}: it
+records how often each \kmer{} occurs and discards entirely where each occurrence sat and
+which \kmers{} were adjacent to which. Two fragments with identical \kmer{} composition but
+completely different arrangement are indistinguishable to the current model. The goal of
+the \texttt{attention} branch is to let the encoder see the arrangement, at a parameter
+budget comparable to the present one.
+
+Throughout, $W$ denotes the window length in base pairs, $k$ the \kmer{} size, $L = W-k+1$
+the number of tokens in a window, $d_{\text{model}}$ the token embedding dimension, $h$ the
+number of attention heads and $d_{\text{head}} = d_{\text{model}}/h$.
+
+\section{Biological background: which positions matter}
+\label{sec:biology}
+
+\subsection{Absolute position in a contig is meaningless}
+
+A contig is an arbitrary fragment of a genome, and three separate facts make its absolute
+coordinate uninformative.
+
+\begin{enumerate}
+\item \textbf{The breakpoints are artefacts.} Where a contig begins and ends is decided by
+read coverage, repeat structure and assembler heuristics, not by biology. The same locus
+assembled from a different sequencing run begins at a different offset.
+\item \textbf{The strand is arbitrary.} A double stranded molecule can be reported as
+either strand; a contig and its reverse complement are the same physical DNA. Nothing
+distinguishes the two except the assembler's bookkeeping.
+\item \textbf{A bacterial chromosome is circular.} There is no first base. Coordinates are
+assigned relative to an annotated origin, and for an unannotated metagenomic contig there
+is not even that.
+\end{enumerate}
+
+Consequently a learned absolute position embedding would be fitting a function of assembly
+bookkeeping. Worse, it would break the invariance the task actually requires: a contig and
+the same locus cut three hundred base pairs earlier belong in the same bin and should
+embed to nearly the same point. An encoder whose representation changes when the
+coordinate origin shifts is modelling noise.
+
+What survives all three objections is the \emph{difference} of two positions. The offset
+between two \kmers{} inside one fragment is a property of the DNA, unchanged by where the
+assembler cut and unchanged by a shift of origin. This is the quantity a positional scheme
+for DNA should encode, and it is what motivates a relative scheme such as RoPE over a
+learned absolute table.
+
+\subsection{Codon periodicity}
+\label{sec:codon}
+
+This is the concept referred to as ``period three'' in what follows, and it is the main
+short-range positional structure in prokaryotic genomes.
+
+Protein coding genes are read by the ribosome in non-overlapping triplets. Each triplet, a
+\emph{codon}, specifies one amino acid through the genetic code, so a coding sequence is
+not a free sequence of bases but a sequence of 64 possible triplets. This has a direct
+statistical consequence: within a gene, the three positions of a codon have systematically
+different base composition. The third position is the most degenerate one, because for many
+amino acids several codons differing only in the third base encode the same residue, so
+mutations there are frequently synonymous and that position drifts toward the organism's
+overall GC content. The first and second positions are constrained by the amino acid
+sequence itself and drift far less. The result is a composition signal whose statistics
+repeat every three bases along a coding region, visible as a period three component in the
+autocorrelation of base composition, and this is what is meant by \emph{codon periodicity}.
+
+Two further facts make it useful for binning rather than merely present. Codon usage bias,
+meaning which of the synonymous codons an organism actually prefers, varies between
+organisms and correlates with the abundance of the matching transfer RNAs; and prokaryotic
+genomes are densely coding, with typically on the order of 85 to 90 percent of the sequence
+inside genes. So for a metagenomic contig the period three signal is present over most of
+its length, and its details are organism characteristic. A bag of \kmers{} sees the
+\emph{average} composition and therefore absorbs codon usage bias only indirectly through
+\kmer{} frequencies; it cannot see that the signal is phased.
+
+Crucially, the phase of this periodicity cannot be read off a contig. A contig has six
+reading frames (three offsets on each strand); it contains many genes, which start at
+different offsets and lie on both strands; and it contains non-coding stretches with no
+frame at all. There is therefore no single correct frame for a contig, which is the reason
+the tokenisation in Section~\ref{sec:tokenisation} uses stride one rather than trying to
+align tokens to codons. What a model can do is become \emph{sensitive to} a period three
+dependence between positions without being told the phase, and that is exactly what a
+relative positional scheme with a period three frequency band provides.
+
+\subsection{Other length scales}
+
+Beyond the codon, several further scales are worth having representable. They motivate the
+frequency ladder of Section~\ref{sec:frequencies} rather than any one architectural choice.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{7.2cm}}
+\toprule
+Scale & Source & Comment \\
+\midrule
+$3$ bp & codon structure & Section~\ref{sec:codon}; present over most of a prokaryotic contig. \\
+$\approx 10.5$ bp & helical periodicity & Sequence dependent DNA curvature and bendability;
+strongest in nucleosome positioning signals, so mainly eukaryotic, weaker here. \\
+$\approx 100$ bp & intergenic spacers, promoters & Short regulatory regions between genes. \\
+$\approx 1$ kb & mean prokaryotic gene length & A natural context size; sets a lower bound on
+a sensible window. \\
+$\gtrsim$ kb & operons, co-oriented gene runs & Genes transcribed as a unit; co-orientation
+persists over several genes. \\
+\bottomrule
+\end{tabular}
+\caption{Biologically motivated length scales in prokaryotic DNA.}
+\end{table}
+
+A further genome scale asymmetry, GC skew, deserves a remark because it is positional but
+\emph{not} usable here. The leading and lagging replication strands have systematically
+different G versus C content, and the skew reverses at the replication origin and terminus.
+This is a real positional effect, but it is defined relative to the origin, which an
+isolated metagenomic contig does not locate. It can therefore inform strand-asymmetry
+features but not a within-contig coordinate.
+
+\section{Tokenisation}
+\label{sec:tokenisation}
+
+\subsection{Overlapping tokens with stride one}
+
+A window of $W$ base pairs is tokenised into $L = W - k + 1$ overlapping \kmers{}, token $t$
+being the \kmer{} starting at offset $t$. Adjacent tokens share $k-1$ bases.
+
+The alternative, non-overlapping tokens with stride $k$, is attractive at first sight for
+$k=3$ because the tokens would then be codons. Section~\ref{sec:codon} explains why this
+does not work: the correct frame is not a property of the contig, so a stride $k$
+tokenisation must pick an arbitrary offset, which is in frame for some genes in the contig
+and out of frame for the rest. It also makes the representation non-equivariant to a one
+base shift of the window start, and such shifts are pure assembly noise. One could in
+principle set the frame from predicted open reading frames, since the pipeline already runs
+an ORF finder for marker genes, but that couples the encoder to gene prediction, fails on
+non-coding regions, and has no analogue on the DNABERT-S benchmark. We therefore keep
+stride one and let the model discover phase sensitivity.
+
+The standard objection to overlapping \kmer{} tokens is information leakage: a masked token
+is almost fully determined by its neighbours, since they share $k-1$ of its $k$ bases. This
+is why DNABERT-2 abandoned overlapping \kmers{} in favour of byte pair encoding. The
+objection does not apply here, because the training objective is contrastive over fragments
+of a contig and never masks a token. What remains is redundancy and compute cost, not a
+correctness problem.
+
+\subsection{Vocabulary and non-standard nucleotides}
+
+The vocabulary is the $4^k$ \kmers{} over $\{A,C,G,T\}$ in UncertainGen's uncanonical
+ordering, plus one \texttt{UNK} token, giving $V = 4^k + 1$; for $k=4$, $V = 257$.
+
+The \texttt{UNK} token exists to keep positions honest. The current
+\texttt{KmerTokenizer.encode} \emph{skips} any \kmer{} containing a non-standard nucleotide,
+which is harmless for a histogram but destructive for a positional model: dropping a token
+splices two non-adjacent \kmers{} together and shifts every subsequent relative offset,
+which is precisely the quantity Section~\ref{sec:biology} identifies as the meaningful one.
+Any \kmer{} containing a character outside $\{A,C,G,T\}$ therefore becomes \texttt{UNK},
+token index $t$ keeps its true base pair offset, and \texttt{UNK} positions are excluded
+from attention by the key padding mask so they contribute nothing to the pooled embedding.
+
+\subsection{Canonical counting is excluded}
+
+The canonical counting method folds each \kmer{} onto its reverse complement, which is
+coherent for a histogram. It is \emph{not} coherent once order matters, because reverse
+complementing a fragment reverses the token order as well as complementing each token;
+folding the tokens individually while leaving the order alone implements neither the
+identity nor the symmetry. The attention model therefore requires the uncanonical method.
+
+Full reverse complement equivariance, in which the fragment and its reverse complement are
+both encoded and the two embeddings combined by a symmetric pooling, is a natural extension
+and is left for a later experiment. It doubles the forward cost, which is why it is not in
+the first version.
+
+\section{Architecture}
+\label{sec:architecture}
+
+The encoder is a small pre-norm transformer:
+
+\begin{enumerate}
+\item an embedding table $E \in \mathbb{R}^{V \times d_{\text{model}}}$ mapping each token
+index to a vector;
+\item $N$ transformer blocks, each a multi-head self-attention sublayer with RoPE applied to
+queries and keys, followed by a position-wise feedforward sublayer, both with residual
+connections and pre-layer-normalisation;
+\item mean pooling over the non-\texttt{UNK} token positions;
+\item a linear projection to the output dimension \texttt{out\_dim}.
+\end{enumerate}
+
+There is no \texttt{[CLS]} token. A contig has no sentence structure and no distinguished
+boundary position, so there is nothing for a \texttt{[CLS]} token to anchor to; mean
+pooling also has the reduction property described next. There is no absolute position
+embedding, for the reasons in Section~\ref{sec:biology}. Only the mean encoder is built;
+the covariance encoder of UncertainGen is not used on this branch.
+
+\subsection{Reduction to the bag-of-\kmers{} model}
+\label{sec:reduction}
+
+Mean pooling makes the attention encoder a strict generalisation of the current model.
+Write $f \in \mathbb{R}^{V}$ for the normalised \kmer{} frequency vector of a window. If the
+attention and feedforward sublayers are disabled, so that each token's representation is
+just its embedding, then the pooled vector is
+\begin{equation}
+\frac{1}{L}\sum_{t=1}^{L} E_{x_t} \;=\; \sum_{v=1}^{V} f_v \, E_v \;=\; E^{\top} f ,
+\end{equation}
+a linear map of exactly the \kmer{} histogram that \texttt{KmerTokenizer.encode} computes.
+The attention model with its sublayers switched off therefore reproduces a linear function
+of the current featurisation, and anything it learns beyond that is attributable to
+arrangement rather than composition. This gives both a clean statement for a write-up and a
+concrete unit test, and it is the main argument for mean pooling over a \texttt{[CLS]}
+token.
+
+\subsection{Parameter budget}
+
+With $V=257$, $d_{\text{model}}=128$, $h=4$, $N=2$, a feedforward expansion of $2$ and
+\texttt{out\_dim} $=256$:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lr}
+\toprule
+Component & Parameters \\
+\midrule
+Token embedding $257 \times 128$ & 32\,896 \\
+Per block: attention $4 \times 128 \times 128$ & 65\,536 \\
+Per block: feedforward $2 \times 128 \times 256$ & 65\,536 \\
+Per block: layer norms & 512 \\
+Two blocks & 263\,168 \\
+Output projection $128 \times 256$ & 32\,768 \\
+\midrule
+Total (excluding biases) & $\approx 328\,800$ \\
+\midrule
+Current mean encoder, for comparison & $\approx 263\,700$ \\
+\bottomrule
+\end{tabular}
+\caption{Parameter count. The attention encoder is of the same order as the multilayer
+perceptron it replaces.}
+\end{table}
+
+The model is thus lightweight in parameters. The cost is not parameters but sequence
+length: self-attention is $O(L^2)$ in time and memory, which is what forces the windowing of
+Section~\ref{sec:windows}. A token embedding of $128$ for a vocabulary of $257$ is
+generous, and smaller values are an obvious first ablation.
+
+\section{Rotary positional embeddings for DNA}
+\label{sec:rope}
+
+\subsection{The standard formulation}
+
+RoPE encodes position by rotating two-dimensional slices of the query and key vectors by an
+angle proportional to the position. Within one head of dimension $d_{\text{head}}$, the
+vector is split into $d_{\text{head}}/2$ pairs of coordinates, and pair $i$ at position $m$
+is rotated by $m\theta_i$, where
+\begin{equation}
+\theta_i \;=\; \mathrm{base}^{-2i/d_{\text{head}}}, \qquad i = 0,\dots,\tfrac{d_{\text{head}}}{2}-1 .
+\label{eq:rope-standard}
+\end{equation}
+The useful property is that the inner product of a rotated query at $m$ and a rotated key at
+$n$ depends on $m$ and $n$ only through $m-n$. The attention logit is therefore a function
+of the relative offset, which is the invariance Section~\ref{sec:biology} asks for: the
+encoder becomes blind to where the window was cut while remaining sensitive to the distance
+between \kmers{}. Each pair $i$ contributes an oscillation in the relative offset at angular
+frequency $\theta_i$, so the set $\{\theta_i\}$ determines which periodicities the
+positional part of attention can express at all.
+
+\subsection{Why the standard formulation cannot express codon periodicity}
+\label{sec:rope-problem}
+
+With stride one tokenisation, one token step is one base pair, so a period of $p$ base pairs
+corresponds to an angular frequency $2\pi/p$ radians per token. Codon periodicity therefore
+requires
+\begin{equation}
+\theta \;=\; \frac{2\pi}{3} \;\approx\; 2.094 \ \text{rad/token} .
+\end{equation}
+
+Now observe that in~\eqref{eq:rope-standard} the largest frequency is
+\begin{equation}
+\theta_0 \;=\; \mathrm{base}^{0} \;=\; 1 \quad \text{for every value of } \mathrm{base},
+\end{equation}
+and the frequencies decrease from there. The representable set is thus contained in
+$(0, 1]$, whatever the base. A function of the relative offset $\Delta$ that is periodic
+with period three requires a frequency that is a positive integer multiple of $2\pi/3$, and
+every such multiple, the smallest being $2.094$, lies above $1$. Standard RoPE therefore
+has no frequency band that is period-three periodic, and the fastest oscillation it admits
+has period $2\pi \approx 6.28$ base pairs.
+
+Two remarks on this. First, the usual remedy of tuning \texttt{base} does not help: the base
+controls only how quickly the frequencies decay from $\theta_0$ toward zero, and
+$\theta_0 = 1$ regardless. Lowering the base shortens the longest representable period, not
+the shortest. Second, the limitation is a property of the parameterisation and not of the
+sampling rate. At one token per base pair the Nyquist frequency is $\pi$ radians per token,
+and $2\pi/3 \approx 2.094 < \pi$, so a period three signal is comfortably representable in
+principle. RoPE's frequency grid simply does not reach it.
+
+The practical consequence is that a plain RoPE drop-in would supply long-range relative
+position while discarding the one short-range signal Section~\ref{sec:codon} identifies as
+both strong and organism-characteristic.
+
+\subsection{A one-parameter generalisation}
+\label{sec:frequencies}
+
+We therefore scale the whole frequency ladder by a configurable maximum:
+\begin{equation}
+\theta_i \;=\; f_{\max} \cdot \mathrm{base}^{-2i/d_{\text{head}}}, \qquad
+f_{\max} \;=\; \frac{2\pi}{3} \ \text{by default}.
+\label{eq:rope-dna}
+\end{equation}
+This reduces to standard RoPE at $f_{\max}=1$ and places the top band exactly on the codon
+period. The remaining bands then decay geometrically and cover the longer scales of
+Section~\ref{sec:biology}.
+
+The base should be chosen so that the slowest band completes roughly one cycle across the
+window, since a band whose period greatly exceeds $W$ is nearly constant over the window and
+contributes almost nothing. Requiring $\theta_{d_{\text{head}}/2-1} \approx 2\pi/W$ gives
+\begin{equation}
+\mathrm{base} \;\approx\; \left(\frac{f_{\max} W}{2\pi}\right)^{\frac{d_{\text{head}}}{d_{\text{head}}-2}}
+\;\approx\; \frac{f_{\max} W}{2\pi} \quad \text{for large } d_{\text{head}},
+\end{equation}
+which for $W=512$ and $d_{\text{head}}=32$ is about $240$. This is far from the textual
+default of $10^4$: with base $10^4$ more than half the rotary dimensions would have periods
+longer than the window and would be wasted. Table~\ref{tab:bands} lists the resulting
+ladder.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{rrr@{\qquad}rrr}
+\toprule
+$i$ & $\theta_i$ & period (bp) & $i$ & $\theta_i$ & period (bp) \\
+\midrule
+0 & 2.0944 & 3.0   & 8  & 0.1352 & 46.5 \\
+1 & 1.4870 & 4.2   & 9  & 0.0960 & 65.5 \\
+2 & 1.0557 & 6.0   & 10 & 0.0682 & 92.2 \\
+3 & 0.7495 & 8.4   & 11 & 0.0484 & 129.9 \\
+4 & 0.5321 & 11.8  & 12 & 0.0344 & 182.9 \\
+5 & 0.3778 & 16.6  & 13 & 0.0244 & 257.7 \\
+6 & 0.2682 & 23.4  & 14 & 0.0173 & 362.9 \\
+7 & 0.1904 & 33.0  & 15 & 0.0123 & 511.2 \\
+\bottomrule
+\end{tabular}
+\caption{Frequency bands from~\eqref{eq:rope-dna} with $f_{\max}=2\pi/3$,
+$\mathrm{base}=240$, $d_{\text{head}}=32$, $W=512$. Band $0$ is the codon period by
+construction, band $4$ sits near the $10.5$ bp helical periodicity, bands $10$ and $11$
+cover intergenic spacer scales, and band $15$ spans the window.}
+\label{tab:bands}
+\end{table}
+
+An alternative worth testing is to pin two bands explicitly at $2\pi/3$ and $2\pi/10.5$ and
+let the rest decay geometrically, rather than relying on the ladder to pass near $10.5$.
+Both $f_{\max}$ and the base should be exposed as flags and recorded in the saved training
+settings, since the frequency schedule is part of the model's definition.
+
+\section{Windows and pair construction}
+\label{sec:windows}
+
+Self-attention is quadratic in the number of tokens, a contig half can be tens of kilobases,
+and the present training loop uses batches of $10^5$ pairs because each sample is a single
+256-dimensional vector. Fragments of a fixed length are therefore necessary, and they
+additionally remove padding and make batching trivial.
+
+A contig of length $\ell$ is tiled into $n = \lfloor \ell / W \rfloor$ non-overlapping
+windows of exactly $W$ base pairs, which are then paired to form $\lfloor n/2 \rfloor$
+positive pairs. A contig of length $2W$ yields two windows and hence one positive pair,
+reproducing the present halving; a contig of $4W$ yields two pairs, and so on. Contigs
+shorter than $2W$ contribute no positive pair. The remainder $\ell \bmod W$ is discarded,
+and the tiling may be centred so that the discarded bases are split between the two ends
+rather than always taken from the $3'$ end.
+
+\paragraph{Which windows to pair.} Pairing window $2j$ with window $2j+1$ would make every
+positive pair a pair of \emph{adjacent} windows. That differs from the present objective,
+where the two halves of a contig are maximally distant, and it risks teaching the encoder
+local continuity rather than genome identity. The implementation therefore draws the two
+windows of a pair uniformly at random among the windows of their contig, without regard to
+their order, and draws them again at each epoch; redrawing is also how the windows of a
+contig beyond the two picked first are used at all, and it acts as augmentation. Pairing
+opposite halves ($j$ with $j + \lfloor n/2 \rfloor$) and pairing adjacent windows are worth
+keeping as ablations, since the comparison is itself informative about how far composition
+is homogeneous along a contig.
+
+\paragraph{Window length.} $W=512$ is the proposed starting point. It is below the mean
+prokaryotic gene length of roughly a kilobase, so most windows lie substantially inside a
+single gene and the period three signal is not diluted by frame changes, while $L=509$
+tokens keeps the quadratic cost tractable on CPU. $W=1024$ is the natural second setting.
+
+\paragraph{Cost.} Since the target data are real assemblies such as ZymoFecal and training
+is to run on CPU, batch size must fall from $10^5$ to the order of $10^2$, and the default of
+200 negative pairs per positive becomes unaffordable. As a first measurement, 150 contigs of
+\texttt{PaPr00000116MP} gave 3421 windows and 1674 positive pairs, and one epoch over those
+plus one negative pair per positive took 139 seconds at $W=512$ and a batch of 32 on one
+CPU. Scaling that to a whole assembly at 200 negatives per positive is out of reach, so the
+negative count has to come down and a profiling run should fix $W$, the batch size and the
+negative count together before any long run is launched.
+
+\section{Training objective}
+
+The objective is unchanged. Only the mean encoder exists on this branch, so training uses
+the \texttt{mean\_only} strategy. The \texttt{mahalanobis} loss with
+\texttt{include\_cov=False} already depends on the mean embeddings alone, so it can be kept
+as it stands, and the saved settings then record \texttt{distance = l2}. No new loss function
+is introduced, which keeps the comparison against the bag-of-\kmers{} model a comparison of
+encoders rather than of objectives.
+
+\section{Inference and evaluation}
+\label{sec:inference}
+
+The binning pipeline requires one embedding per contig, over the whole contig, so that the
+comparison with SemiBin2 remains valid. At inference a contig is tiled into windows of $W$
+base pairs and the window embeddings are averaged, with a final short remainder either
+discarded or, if it is the only window, padded and masked.
+
+This is a deliberate train-test asymmetry: the encoder is trained on single windows and
+applied as an average over windows. It is sound, since the pooled representation is an
+average over positions in either case, but it should be stated explicitly in any write-up,
+and length-weighted versus uniform averaging over windows is worth an ablation.
+
+\section{Where it lives in the code}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{9.3cm}}
+\toprule
+Place & What it does \\
+\midrule
+\texttt{KmerTokenizer.encode\_tokens} & Numbers the \kmers{} of a sequence with stride one,
+keeping their order, with \texttt{UNK} for the \kmers{} holding a non-standard nucleotide. \\
+\texttt{src/windowdataset.py} & \texttt{WindowDataset}: cuts the contigs into windows and
+draws the positive and negative pairs (Section~\ref{sec:windows}). \\
+\texttt{RotaryPositionalEmbedding} & The rotations, with the $f_{\max}$ of
+equation~\eqref{eq:rope-dna}. \\
+\texttt{rope\_base\_for\_window} & The base that spreads the bands over the window. \\
+\texttt{AttentionModel} & The encoder (Section~\ref{sec:architecture}). Only a mean encoder,
+so \texttt{forward} returns a tuple of one tensor. \\
+\texttt{embed\_sequence\_windows} & Embeds a whole contig by averaging over its windows
+(Section~\ref{sec:inference}). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+It is reached with \texttt{-{}-architecture attention}, which needs
+\texttt{-{}-tokenizer\_method uncanonical} and \texttt{-{}-strategy mean\_only}; the default
+stays the multilayer perceptron, so UncertainGen's defaults are unchanged. The architecture
+and the window length are recorded in the saved settings, and \texttt{load\_model} reads
+them to rebuild the right encoder, so the models saved before this still load. The
+\texttt{dnaberts} task does not support the attention encoder yet, since it embeds through
+both encoders.
+
+Two checks are worth keeping: \texttt{test\_reduces\_to\_a\_linear\_map\_of\_the\_kmer\_profile}
+pins the reduction property of Section~\ref{sec:reduction}, and
+\texttt{test\_scores\_depend\_only\_on\_the\_offset} pins the relative-position property of
+Section~\ref{sec:rope}.
+
+\section{Open questions}
+
+\begin{enumerate}
+\item Frequency schedule: geometric from $f_{\max}=2\pi/3$, versus explicitly pinned codon
+and helical bands (Section~\ref{sec:frequencies}).
+\item $d_{\text{model}}$: $128$ is generous for a vocabulary of $257$; test smaller.
+\item Reverse complement equivariance via a twin pass, deferred from the first version.
+\item Whether a period three signal is in fact being used: an informative diagnostic is to
+inspect the learned attention as a function of relative offset and test for a period three
+component, and to compare against an ablation with $f_{\max}=1$.
+\item A cheap baseline that separates adjacency from ordering: feed the multilayer
+perceptron a \kmer{} transition matrix instead of a histogram. If that recovers most of the
+gain, attention is buying ordering rather than adjacency.
+\end{enumerate}
+
+\end{document}

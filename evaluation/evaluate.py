@@ -4,7 +4,7 @@ import argparse
 import numpy as np
 import pandas as pd
 import torch
-from src.model import load_model
+from src.model import load_model, embed_sequence_windows
 from src.tokenizer import KmerTokenizer
 from sklearn.cluster import DBSCAN
 from sklearn.neighbors import kneighbors_graph, sort_graph_by_row_values
@@ -52,6 +52,19 @@ def load_model_and_tokenizer(args):
     k, kmer_counting_method = settings['k'], settings['kmer_counting_method']
     kmer_pseudocount, distance = settings['kmer_pseudocount'], settings['distance']
 
+    # The architecture, which the command line cannot override since the saved weights belong to one of them, and the
+    # window length the attention encoder was trained with (see embed_sequence_windows)
+    settings['architecture'] = training_settings.get('architecture', 'mlp')
+    print(f"\t- architecture: {settings['architecture']}")
+    if settings['architecture'] == 'attention':
+        settings['window_len'] = training_settings.get('window_len')
+        if settings['window_len'] is None:
+            raise ValueError(
+                f"{args.model_path} holds an attention encoder but does not record the window length it was trained "
+                f"with, so the contigs cannot be cut as in training."
+            )
+        print(f"\t- window_len: {settings['window_len']}")
+
     # Define the tokenizer
     print(f"+ Defining tokenizer (counting method={kmer_counting_method})")
     tokenizer = KmerTokenizer(k=k, counting_method=kmer_counting_method)
@@ -60,7 +73,7 @@ def load_model_and_tokenizer(args):
     return model, tokenizer, settings
 
 
-def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance):
+def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, architecture='mlp', window_len=None):
     """
     SemiBin2's long read binning of the contigs of an assembly: embed the contigs, cluster them together with
     their coverage, and select the bins using the single-copy marker genes (see the README).
@@ -105,11 +118,18 @@ def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance):
             contig_names.append(contig_name)
             contig_lens.append(len(seq))
             contig_seqs[contig_name] = seq
-            kmer_feature = torch.from_numpy(
-                tokenizer.encode(seq, pseudocount=kmer_pseudocount)
-            ).to(torch.float).unsqueeze(0)
-            emb = model.forward(kmer_feature)
-            contig_embs.append(torch.cat(emb, dim=1) if distance == "mahalanobis" else emb[0])
+            if architecture == 'attention':
+                # The attention encoder reads windows of one length, so the contig is cut into windows as in training
+                # and the embeddings of the windows are averaged
+                contig_embs.append(embed_sequence_windows(
+                    model=model, tokenizer=tokenizer, seq=seq, window_len=window_len
+                ))
+            else:
+                kmer_feature = torch.from_numpy(
+                    tokenizer.encode(seq, pseudocount=kmer_pseudocount)
+                ).to(torch.float).unsqueeze(0)
+                emb = model.forward(kmer_feature)
+                contig_embs.append(torch.cat(emb, dim=1) if distance == "mahalanobis" else emb[0])
 
     contig_embs = torch.cat(contig_embs, dim=0)
     contig_lens = np.asarray(contig_lens)
@@ -351,6 +371,15 @@ if __name__ == "__main__":
     # Load the model and the settings it was trained with, which both tasks embed the sequences with
     model, tokenizer, settings = load_model_and_tokenizer(args)
 
+    if args.task == "dnaberts" and settings["architecture"] == "attention":
+        # species_binning embeds the sequences through the mean and the covariance encoders, which the attention
+        # encoder does not have, and the sequences of that benchmark are of one length anyway, so they would be read
+        # as windows rather than cut into them
+        parser.error(
+            "the 'dnaberts' task does not support --architecture attention yet: it embeds the sequences through both "
+            "encoders, and the attention encoder has no covariance encoder."
+        )
+
     if args.task == "dnaberts":
         species_binning.run(
             model=model, tokenizer=tokenizer, data_dir=args.data_dir, species_list=args.species.split(","),
@@ -362,5 +391,6 @@ if __name__ == "__main__":
     else:
         run_long_read_binning(
             args, model=model, tokenizer=tokenizer, kmer_pseudocount=settings["kmer_pseudocount"],
-            distance=settings["distance"],
+            distance=settings["distance"], architecture=settings["architecture"],
+            window_len=settings.get("window_len"),
         )

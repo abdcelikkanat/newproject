@@ -230,3 +230,11 @@ class PairDataset(Dataset):
         """
         return self.__pair_sampling_strategy
 
+    def resamples_pairs_each_epoch(self):
+        """
+        Return whether the training loop should call resample_negatives at the beginning of each epoch, which only the
+        'semibin2' sampling needs: 'default' draws its pairs once, in the constructor. WindowDataset answers the same
+        question, so that the training loop does not need to know which dataset it was given.
+        """
+        return self.__pair_sampling_strategy == 'semibin2'
+

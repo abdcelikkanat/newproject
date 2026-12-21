@@ -1,7 +1,9 @@
 import os
 import time
+import math
 import torch
 import argparse
+import numpy as np
 from torch import device
 from functools import partial
 from torch.utils.tensorboard import SummaryWriter
@@ -11,10 +13,19 @@ from torch.utils.data.distributed import DistributedSampler
 from src.utils import set_seed
 from src.tokenizer import KmerTokenizer
 from src.pairdataset import PairDataset
+from src.windowdataset import WindowDataset
 
 
-# Activations of the hidden layers: UncertainGen uses Sigmoid, SemiBin2 uses LeakyReLU
-ACTIVATIONS = {'sigmoid': torch.nn.Sigmoid, 'leaky_relu': torch.nn.LeakyReLU}
+# Activations of the hidden layers: UncertainGen uses Sigmoid, SemiBin2 uses LeakyReLU. 'gelu' is the usual activation
+# of the feedforward block of a transformer, and the default of AttentionModel.
+ACTIVATIONS = {
+    'sigmoid': torch.nn.Sigmoid, 'leaky_relu': torch.nn.LeakyReLU, 'gelu': torch.nn.GELU, 'relu': torch.nn.ReLU,
+}
+
+# The angular frequency of the highest rotary frequency band, in radians per token. With the k-mers numbered with
+# stride 1 a token step is one base, so a period of p bases is 2*pi/p radians per token, and 2*pi/3 puts the band on the
+# three base periodicity the genetic code induces in a coding region (see notes/attention_model.tex).
+ROPE_F_MAX_CODON = 2. * math.pi / 3.
 
 
 class Model(torch.nn.Module):
@@ -128,6 +139,390 @@ class Model(torch.nn.Module):
         ], path)
 
 
+class RotaryPositionalEmbedding(torch.nn.Module):
+    def __init__(self, dim:int, max_positions:int, f_max:float, base:float):
+        """
+        Rotary positional embeddings (RoPE), rotating the coordinate pair i of the queries and the keys at position m by
+        the angle m * theta_i, so that the attention score of two tokens depends on their positions only through the
+        offset between them. A contig begins wherever the assembler cut it, so the absolute position of a k-mer in a
+        window carries no biology, while the offset between two k-mers does (see notes/attention_model.tex).
+
+        The frequencies are theta_i = f_max * base^(-2i/dim), which is the usual definition scaled by f_max. The scaling
+        matters: with f_max = 1, the usual value, theta_0 = 1 radian per token whatever the base, so the shortest period
+        the bands can hold is 2*pi, about 6.3 bases, and the three base periodicity of a coding region (2*pi/3, about
+        2.09 radians per token) is out of reach. The base only sets how fast the bands decay from theta_0 towards 0, so
+        it cannot be used in its place.
+        Arguments:
+            dim: Size of the head the rotation is applied to, which must be even
+            max_positions: Number of positions to precompute the rotations of, i.e. the tokens of a window
+            f_max: Angular frequency of the highest band, in radians per token (ROPE_F_MAX_CODON: the codon period)
+            base: The bands decay geometrically by this factor over the head (see rope_base_for_window)
+        """
+        super(RotaryPositionalEmbedding, self).__init__()
+
+        assert dim % 2 == 0, f"RoPE rotates pairs of coordinates, so the head size ({dim}) must be even!"
+        assert f_max <= math.pi, (
+            f"The highest rotary frequency ({f_max} radians per token) is above the Nyquist frequency of one token per "
+            f"base (pi), so it cannot be told apart from a lower one."
+        )
+
+        # The angular frequency of each band, theta_i = f_max * base^(-2i/dim)
+        frequencies = f_max * base ** (-torch.arange(0, dim, 2, dtype=torch.float) / dim)
+        # The rotation angle of each band at each position. The two halves of a head are rotated together (the
+        # convention of the usual implementations), so each angle is held twice.
+        angles = torch.outer(torch.arange(max_positions, dtype=torch.float), frequencies)
+        angles = torch.cat((angles, angles), dim=-1)
+
+        # Shaped to broadcast over the batch and the heads of a tensor of shape B x heads x positions x dim. They are
+        # not saved with the model, since they only depend on the arguments above, which are.
+        self.register_buffer("cos", angles.cos()[None, None, :, :], persistent=False)
+        self.register_buffer("sin", angles.sin()[None, None, :, :], persistent=False)
+
+    @staticmethod
+    def __rotate_half(x: torch.Tensor):
+        """
+        Turn the coordinate pairs of the last dimension by a quarter, i.e. map (x1, x2) to (-x2, x1) where x1 and x2 are
+        its two halves
+        """
+        half = x.shape[-1] // 2
+
+        return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+    def forward(self, x: torch.Tensor):
+        """
+        Rotate the queries or the keys
+        Arguments:
+            x: A tensor of shape B x heads x positions x dim
+        """
+        positions = x.shape[-2]
+        assert positions <= self.cos.shape[-2], \
+            f"The rotations were precomputed for {self.cos.shape[-2]} positions, but {positions} are needed!"
+        cos, sin = self.cos[:, :, :positions, :], self.sin[:, :, :positions, :]
+
+        return x * cos + self.__rotate_half(x) * sin
+
+
+def rope_base_for_window(token_num:int, f_max:float = ROPE_F_MAX_CODON, head_dim:int = 32):
+    """
+    Return the rotary base that spreads the frequency bands over a window, i.e. the one for which the lowest band
+    completes about one turn over the 'token_num' tokens of the window. A band whose period is much longer than the
+    window hardly turns over it and carries almost nothing, which is what the base of 10^4 of the language models would
+    give here: with a window of 512 bases, more than half of the bands would have a period longer than the window.
+    """
+    assert token_num > 1, "A window of one token has no offsets to encode!"
+
+    # Solve f_max * base^(-(head_dim - 2)/head_dim) = 2*pi/token_num for the base
+    return (f_max * token_num / (2. * math.pi)) ** (head_dim / (head_dim - 2.))
+
+
+class SelfAttention(torch.nn.Module):
+    def __init__(self, d_model:int, num_heads:int, dropout:float, rope: RotaryPositionalEmbedding):
+        """
+        Multi-head self-attention, with the queries and the keys rotated by RoPE. The rotations are shared with the
+        other blocks, since they only depend on the head size and the window.
+        """
+        super(SelfAttention, self).__init__()
+
+        assert d_model % num_heads == 0, \
+            f"The embedding size ({d_model}) must be a multiple of the number of heads ({num_heads})!"
+
+        self.__num_heads = num_heads
+        self.__head_dim = d_model // num_heads
+        self.__dropout = dropout
+        self.rope = rope
+        self.qkv = torch.nn.Linear(d_model, 3 * d_model)
+        self.out = torch.nn.Linear(d_model, d_model)
+
+    def forward(self, x: torch.Tensor, keep: torch.Tensor):
+        """
+        Arguments:
+            x: The token representations, a tensor of shape B x L x d_model
+            keep: Which tokens take part in the attention, a boolean tensor of shape B x L (False: UNK)
+        """
+        batch_size, token_num, _ = x.shape
+
+        # Project to the queries, keys and values, and split them over the heads: B x heads x L x head_dim
+        qkv = self.qkv(x).reshape(batch_size, token_num, 3, self.__num_heads, self.__head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)
+        query, key, value = qkv[0], qkv[1], qkv[2]
+
+        # Rotate the queries and the keys, so that their inner product depends on the offset between the two tokens
+        query, key = self.rope(query), self.rope(key)
+
+        # Let every token attend to the tokens that are not UNK. A boolean mask is True where attention is allowed.
+        attention_mask = keep[:, None, None, :]
+        output = torch.nn.functional.scaled_dot_product_attention(
+            query, key, value, attn_mask=attention_mask, dropout_p=self.__dropout if self.training else 0.
+        )
+
+        # Concatenate the heads and project back
+        output = output.transpose(1, 2).reshape(batch_size, token_num, -1)
+
+        return self.out(output)
+
+
+class TransformerBlock(torch.nn.Module):
+    def __init__(self, d_model:int, num_heads:int, ffn_mult:int, dropout:float, activation:str,
+                 rope: RotaryPositionalEmbedding):
+        """
+        A pre-norm transformer block: self-attention and a position-wise feedforward block, each over a residual
+        connection and each reading a normalized input
+        """
+        super(TransformerBlock, self).__init__()
+
+        self.norm_attention = torch.nn.LayerNorm(d_model)
+        self.attention = SelfAttention(d_model=d_model, num_heads=num_heads, dropout=dropout, rope=rope)
+        self.norm_ffn = torch.nn.LayerNorm(d_model)
+        self.ffn = torch.nn.Sequential(
+            torch.nn.Linear(d_model, ffn_mult * d_model),
+            ACTIVATIONS[activation](),
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(ffn_mult * d_model, d_model),
+        )
+        self.dropout = torch.nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor, keep: torch.Tensor):
+        x = x + self.dropout(self.attention(self.norm_attention(x), keep=keep))
+        x = x + self.dropout(self.ffn(self.norm_ffn(x)))
+
+        return x
+
+
+class AttentionEncoder(torch.nn.Module):
+    def __init__(
+            self, vocab_size:int, out_dim:int, max_positions:int, num_layers:int, d_model:int, num_heads:int,
+            ffn_mult:int, dropout:float, activation:str, rope_f_max:float, rope_base:float, unk_token_id:int,
+    ):
+        """
+        The encoder of AttentionModel, which the arguments are documented on
+        """
+        super(AttentionEncoder, self).__init__()
+
+        self.__unk_token_id = unk_token_id
+        self.__num_layers = num_layers
+
+        self.embedding = torch.nn.Embedding(vocab_size, d_model)
+        rope = RotaryPositionalEmbedding(
+            dim=d_model // num_heads, max_positions=max_positions, f_max=rope_f_max, base=rope_base
+        )
+        self.blocks = torch.nn.ModuleList([
+            TransformerBlock(
+                d_model=d_model, num_heads=num_heads, ffn_mult=ffn_mult, dropout=dropout, activation=activation,
+                rope=rope,
+            )
+            for _ in range(num_layers)
+        ])
+        # The residual stream of a pre-norm transformer is normalized once more before it is read. With no block there
+        # is no residual stream, and leaving the normalization out then keeps the pooled window exactly a linear map of
+        # the k-mer profile (see the pooling below), which is what the reduction test checks.
+        self.norm = torch.nn.LayerNorm(d_model) if num_layers > 0 else torch.nn.Identity()
+        self.out = torch.nn.Linear(d_model, out_dim)
+
+    def forward(self, tokens: torch.Tensor):
+        """
+        Arguments:
+            tokens: The token ids of a batch of windows, a tensor of shape B x L
+        Returns:
+            One embedding per window, a tensor of shape B x out_dim
+        """
+        # The UNK tokens, i.e. the k-mers holding a non-standard nucleotide, are left out of the attention and of the
+        # pooling. A window of nothing but UNK would leave every token with no token to attend to, which softmax cannot
+        # normalize, so its first token is kept and the window is embedded as a window of UNK.
+        keep = tokens != self.__unk_token_id
+        fully_unknown = ~keep.any(dim=1)
+        if bool(fully_unknown.any()):
+            keep = keep.clone()
+            keep[fully_unknown, 0] = True
+
+        # Embed the tokens and run the blocks
+        x = self.embedding(tokens)
+        for block in self.blocks:
+            x = block(x, keep=keep)
+        x = self.norm(x)
+
+        # Average over the tokens. Averaging is what makes the encoder a generalization of the k-mer profile model:
+        # with no block, the average of the token embeddings is E^T f, a linear map of the normalized k-mer profile f,
+        # so whatever the blocks add is what the arrangement of the k-mers carries over their counts.
+        mask = keep.unsqueeze(-1).to(x.dtype)
+        pooled = (x * mask).sum(dim=1) / mask.sum(dim=1)
+
+        return self.out(pooled)
+
+
+class AttentionModel(torch.nn.Module):
+    def __init__(
+            self, vocab_size:int, max_positions:int, out_dim:int=256, seed:int=0, num_layers:int=2, d_model:int=128,
+            num_heads:int=4, ffn_mult:int=2, dropout:float=0.2, activation:str="gelu",
+            rope_f_max:float=ROPE_F_MAX_CODON, rope_base:float=0., unk_token_id:int=None,
+    ):
+        """
+        An attention encoder over the k-mers of a window, numbered with stride 1 and in their order
+        (KmerTokenizer.encode_tokens), in place of the multilayer perceptron over their counts of Model. Only the mean
+        encoder is built: the covariance encoder of UncertainGen is not used on this branch, so forward returns a tuple
+        of one tensor, which is what the losses that do not read the covariance expect.
+        Arguments:
+            vocab_size: Number of token ids, i.e. the k-mers plus the UNK token (KmerTokenizer.get_vocab_size)
+            max_positions: Number of tokens of a window, window_len - k + 1
+            out_dim: Size of the embedding of a window
+            seed: Seed of the parameter initialization
+            num_layers: Number of transformer blocks (0: no block, see AttentionEncoder.norm)
+            d_model: Size of the token embeddings
+            num_heads: Number of attention heads. d_model must be a multiple of it, and the head size must be even
+            ffn_mult: The feedforward block of a transformer widens d_model by this factor
+            dropout: Dropout of the attention, the feedforward block and the residual connections
+            activation: Activation of the feedforward block (see ACTIVATIONS)
+            rope_f_max: Angular frequency of the highest rotary band (see RotaryPositionalEmbedding)
+            rope_base: Decay of the rotary bands, or 0 to spread them over the window (see rope_base_for_window)
+            unk_token_id: Id of the UNK token, which is left out of the attention and the pooling (None: vocab_size - 1,
+                which is where KmerTokenizer puts it)
+        """
+        super(AttentionModel, self).__init__()
+
+        # Set the parameters
+        self.__vocab_size = vocab_size
+        self.__max_positions = max_positions
+        self.__out_dim = out_dim
+        self.__seed = seed
+        self.__num_layers = num_layers
+        self.__d_model = d_model
+        self.__num_heads = num_heads
+        self.__ffn_mult = ffn_mult
+        self.__dropout = dropout
+        self.__activation = activation
+        self.__rope_f_max = rope_f_max
+        self.__unk_token_id = vocab_size - 1 if unk_token_id is None else unk_token_id
+
+        assert num_layers >= 0, "The number of transformer blocks cannot be negative!"
+        assert activation in ACTIVATIONS, f"Unknown activation: {activation} (choose from {list(ACTIVATIONS)})"
+        assert 0 <= self.__unk_token_id < vocab_size, f"The UNK token id is outside the vocabulary of {vocab_size}!"
+
+        # Resolve the rotary base, so that the value the model was built with is the one it is saved with
+        self.__rope_base = rope_base if rope_base > 0 else rope_base_for_window(
+            token_num=max_positions, f_max=rope_f_max, head_dim=d_model // num_heads
+        )
+
+        # Set the seed
+        set_seed(self.__seed)
+
+        # Define the layers. The encoder is named 'mean_encoder' as in Model, so that the training loop finds it.
+        self.mean_encoder = AttentionEncoder(
+            vocab_size=vocab_size, out_dim=out_dim, max_positions=max_positions, num_layers=num_layers,
+            d_model=d_model, num_heads=num_heads, ffn_mult=ffn_mult, dropout=dropout, activation=activation,
+            rope_f_max=rope_f_max, rope_base=self.__rope_base, unk_token_id=self.__unk_token_id,
+        )
+
+    def forward(self, input: torch.Tensor):
+        """
+        Forward pass
+        Arguments:
+            input: The token ids of a batch of windows, a tensor of shape B x L
+        Returns:
+            A tuple of one tensor, the embeddings of the windows
+        """
+        return (self.mean_encoder(input),)
+
+    def get_vocab_size(self):
+        return self.__vocab_size
+
+    def get_max_positions(self):
+        return self.__max_positions
+
+    def get_out_dim(self):
+        return self.__out_dim
+
+    def get_seed(self):
+        return self.__seed
+
+    def get_num_layers(self):
+        return self.__num_layers
+
+    def get_d_model(self):
+        return self.__d_model
+
+    def get_num_heads(self):
+        return self.__num_heads
+
+    def get_ffn_mult(self):
+        return self.__ffn_mult
+
+    def get_dropout(self):
+        return self.__dropout
+
+    def get_activation(self):
+        return self.__activation
+
+    def get_rope_f_max(self):
+        return self.__rope_f_max
+
+    def get_rope_base(self):
+        return self.__rope_base
+
+    def get_unk_token_id(self):
+        return self.__unk_token_id
+
+    def save(self, path:str, training_settings:dict=None):
+        """
+        Save the model as [kwargs, state_dict, training_settings], as Model.save does. The settings record
+        'architecture', which load_model reads to know which of the two to rebuild.
+        """
+        torch.save([
+            {'vocab_size': self.get_vocab_size(), 'max_positions': self.get_max_positions(),
+             'out_dim': self.get_out_dim(), 'seed': self.get_seed(), 'num_layers': self.get_num_layers(),
+             'd_model': self.get_d_model(), 'num_heads': self.get_num_heads(), 'ffn_mult': self.get_ffn_mult(),
+             'dropout': self.get_dropout(), 'activation': self.get_activation(),
+             'rope_f_max': self.get_rope_f_max(), 'rope_base': self.get_rope_base(),
+             'unk_token_id': self.get_unk_token_id()},
+            self.state_dict(),
+            {**(training_settings or {}), 'architecture': 'attention'},
+        ], path)
+
+
+# The architectures a saved model can hold. The models saved before this fall back to 'mlp', the only one there was.
+ARCHITECTURES = {'mlp': Model, 'attention': AttentionModel}
+
+
+def embed_sequence_windows(model: AttentionModel, tokenizer: KmerTokenizer, seq: str, window_len: int, device=None):
+    """
+    Embed a sequence with an attention encoder, which reads windows of one length while the binning needs one
+    embedding per contig: the sequence is cut into windows of 'window_len' bases, as in training, and the embeddings of
+    the windows are averaged. The encoder is thus trained on single windows and applied to an average over them, which
+    is worth keeping in mind when reporting the results (see notes/attention_model.tex).
+
+    The bases that do not fill a window are split between the two ends of the sequence, as WindowDataset does. A
+    sequence shorter than one window is read as a single window padded with UNK tokens, which the encoder leaves out of
+    the attention and of the pooling, so the padding does not move the embedding.
+    Arguments:
+        model: An AttentionModel
+        tokenizer: The KmerTokenizer the model was trained with
+        seq: An upper-case DNA sequence
+        window_len: Length of a window in bases, the one the model was trained with
+    Returns:
+        The embedding of the sequence, a tensor of shape 1 x out_dim
+    """
+    token_num = window_len - tokenizer.get_k() + 1
+    window_num = len(seq) // window_len
+
+    if window_num == 0:
+        # Shorter than one window: pad the tokens of the whole sequence with UNK
+        tokens = tokenizer.encode_tokens(seq)[:token_num]
+        window = np.full(token_num, tokenizer.get_unk_token_id(), dtype=np.int64)
+        window[:len(tokens)] = tokens
+        windows = window[None, :]
+    else:
+        start = (len(seq) - window_num * window_len) // 2
+        windows = np.stack([
+            tokenizer.encode_tokens(seq[start + i * window_len:start + (i + 1) * window_len])
+            for i in range(window_num)
+        ])
+
+    windows = torch.from_numpy(windows).to(torch.long)
+    if device is not None:
+        windows = windows.to(device)
+
+    # Average the embeddings of the windows, keeping the batch dimension of one sequence
+    return model.forward(windows)[0].mean(dim=0, keepdim=True)
+
+
 def load_model(path:str):
     """
     Load a model saved by Model.save
@@ -135,12 +530,18 @@ def load_model(path:str):
         The model, and the settings it was trained with: k, kmer_counting_method, kmer_pseudocount, loss_name,
         strategy, sampling, and distance, the distance to bin with ('mahalanobis' if the covariance encoder was trained,
         'l2' otherwise). The models saved before the settings were recorded give an empty dictionary.
+        'architecture' says which model was saved, 'mlp' (Model) or 'attention' (AttentionModel); the models saved
+        before AttentionModel was added do not record it, and are the multilayer perceptron.
     """
     saved = torch.load(path, map_location=torch.device("cpu"))
     kwargs, state_dict = saved[0], saved[1]
     training_settings = saved[2] if len(saved) > 2 else {}
 
-    model = Model(**kwargs)
+    architecture = training_settings.get('architecture', 'mlp')
+    assert architecture in ARCHITECTURES, \
+        f"Unknown architecture in {path}: {architecture} (known: {list(ARCHITECTURES)})"
+
+    model = ARCHITECTURES[architecture](**kwargs)
     model.load_state_dict(state_dict)
 
     return model, training_settings
@@ -176,8 +577,10 @@ def loss_func(
 
     elif loss_name == "mahalanobis":
 
-        left_mean, left_cov = left_embs
-        right_mean, right_cov = right_embs
+        # Only the mean embeddings are read unless the covariance is included, so that the models that have no
+        # covariance encoder (AttentionModel, whose forward returns a tuple of one tensor) can be trained with this
+        # loss as well
+        left_mean, right_mean = left_embs[0], right_embs[0]
 
         # Compute the term (m_i - m_j)^2
         squared_diff = (left_mean - right_mean) ** 2
@@ -188,6 +591,8 @@ def loss_func(
             log_expectation = -squared_diff.sum(dim=1) / 4.
 
         else:
+
+            left_cov, right_cov = left_embs[1], right_embs[1]
 
             # Compute the term (m_i - m_j)^2 / (s_i + s_j)
             squared_diff = squared_diff / (left_cov + right_cov)
@@ -201,6 +606,16 @@ def loss_func(
 
     else:
         raise ValueError(f"Unknown loss function name: {loss_name}")
+
+
+def set_encoder_modes(model, mean_training: bool, cov_training: bool):
+    """
+    Put the encoders in the training or the evaluation mode. AttentionModel only has a mean encoder, so the mode of the
+    covariance encoder is set only if there is one.
+    """
+    model.mean_encoder.train(mean_training)
+    if hasattr(model, 'cov_encoder'):
+        model.cov_encoder.train(cov_training)
 
 
 def train_batch(model, criterion, optimizer, left_kmers: torch.Tensor, right_kmers: torch.Tensor, labels: torch.Tensor):
@@ -261,8 +676,9 @@ def train(
             f"'mahalanobis' loss."
         )
 
-    # 'semibin2' sampling draws new negative pairs at each epoch, as SemiBin2 does
-    resample_negatives = data_loader.dataset.get_pair_sampling_strategy() == "semibin2"
+    # Whether the dataset draws new pairs at each epoch: 'semibin2' sampling does, as SemiBin2 does, and WindowDataset
+    # also draws the windows of the positive pairs again
+    resample_negatives = data_loader.dataset.resamples_pairs_each_epoch()
 
     def make_scheduler(optimizer):
         # Multiply the learning rate by lr_decay after each epoch (SemiBin2: 0.9, 1.0: no decay).
@@ -301,14 +717,11 @@ def train(
 
     # Set the correct training/evaluation modes
     if strategy in ["mean_only", "sequential"]:
-        model.mean_encoder.train()
-        model.cov_encoder.eval()
+        set_encoder_modes(model, mean_training=True, cov_training=False)
     elif strategy == "cov_only":
-        model.cov_encoder.train()
-        model.mean_encoder.eval()
+        set_encoder_modes(model, mean_training=False, cov_training=True)
     elif strategy == "together":
-        model.mean_encoder.train()
-        model.cov_encoder.train()
+        set_encoder_modes(model, mean_training=True, cov_training=True)
     else:
         raise ValueError(f"Unknown strategy name: {strategy}")
 
@@ -340,8 +753,7 @@ def train(
                 print(f"   - Only the covariance parameters are included in the optimizer now! (lr = {lr})")
 
             # Set the correct model modes
-            model.mean_encoder.eval()
-            model.cov_encoder.train()
+            set_encoder_modes(model, mean_training=False, cov_training=True)
 
 
         # Draw new negative pairs. The first epoch uses the ones drawn when the dataset was built, as in SemiBin2.
@@ -397,11 +809,33 @@ def train(
     print(f"\t- Completed (Device {device}).")
 
 
+def build_model(architecture:str, training_dataset, out_dim:int, seed:int, num_layers:int, hidden_dim:int,
+                activation:str, d_model:int, num_heads:int, ffn_mult:int, dropout:float, rope_f_max:float,
+                rope_base:float):
+    """
+    Build the model the architecture asks for, over the features or the windows of the dataset
+    """
+    if architecture == 'attention':
+        return AttentionModel(
+            vocab_size=training_dataset.get_vocab_size(), max_positions=training_dataset.get_token_num(),
+            out_dim=out_dim, seed=seed, num_layers=num_layers, d_model=d_model, num_heads=num_heads,
+            ffn_mult=ffn_mult, dropout=dropout, activation=activation, rope_f_max=rope_f_max, rope_base=rope_base,
+            unk_token_id=training_dataset.get_vocab_size() - 1,
+        )
+
+    return Model(
+        input_dim=training_dataset.get_input_feature_dim(), out_dim=out_dim, seed=seed, num_layers=num_layers,
+        hidden_dim=hidden_dim, activation=activation,
+    )
+
+
 def main_worker(
         device, world_size, distributed:bool, training_dataset: PairDataset, output_path: str, checkpoint: str,
         out_dim: int, strategy: str, lr:float, epoch_num:int, batch_size:int, loss_name: str, loss_threshold:float,
         save_every: int, log_dir:str, seed: int, num_layers: int = 1, hidden_dim: int = 512,
         activation: str = "sigmoid", lr_decay: float = 1.0, drop_last_batch: bool = False, training_settings: dict = None,
+        architecture: str = "mlp", d_model: int = 128, num_heads: int = 4, ffn_mult: int = 2, dropout: float = 0.2,
+        rope_f_max: float = ROPE_F_MAX_CODON, rope_base: float = 0.,
 ):
     ### Initialize the device
     if distributed:
@@ -425,9 +859,10 @@ def main_worker(
     )
 
     ### Define the model
-    model = Model(
-        input_dim=training_dataset.get_input_feature_dim(), out_dim=out_dim, seed=seed, num_layers=num_layers,
-        hidden_dim=hidden_dim, activation=activation,
+    model = build_model(
+        architecture=architecture, training_dataset=training_dataset, out_dim=out_dim, seed=seed,
+        num_layers=num_layers, hidden_dim=hidden_dim, activation=activation, d_model=d_model, num_heads=num_heads,
+        ffn_mult=ffn_mult, dropout=dropout, rope_f_max=rope_f_max, rope_base=rope_base,
     )
     if checkpoint != "":
         print(f"+ Loading the model from the checkpoint: {checkpoint}")
@@ -534,14 +969,57 @@ if __name__ == "__main__":
         help="Contigs shorter than this are not used (0: all contigs). SemiBin2's --min-len: 1000 or 2500 bp"
     )
     parser.add_argument(
-        '--num_layers', type=int, default=1, help='Number of hidden layers of the encoders (SemiBin2: 2)'
+        '--num_layers', type=int, default=None,
+        help="Number of hidden layers of the encoders, or of transformer blocks with --architecture attention "
+             "(default: 1, UncertainGen; SemiBin2: 2; attention: 2)"
     )
     parser.add_argument(
-        '--hidden_dim', type=int, default=512, help='Size of the hidden layers (SemiBin2: 512)'
+        '--hidden_dim', type=int, default=512, help='Size of the hidden layers (SemiBin2: 512). Not used by --architecture attention'
     )
     parser.add_argument(
-        '--activation', type=str, default="sigmoid",
-        help="Activation of the hidden layers (sigmoid, leaky_relu). SemiBin2: leaky_relu"
+        '--activation', type=str, default=None,
+        help="Activation of the hidden layers, or of the feedforward block with --architecture attention "
+             "(sigmoid, leaky_relu, gelu, relu). Default: sigmoid (UncertainGen; SemiBin2: leaky_relu), "
+             "or gelu for the attention encoder"
+    )
+
+    ### The attention encoder (see notes/attention_model.tex)
+    parser.add_argument(
+        '--architecture', type=str, default="mlp",
+        help="Encoder to train: 'mlp' (UncertainGen, a multilayer perceptron over the k-mer counts) or 'attention' "
+             "(a transformer over the k-mers of a window, numbered with stride 1 and kept in their order). The "
+             "attention encoder needs --tokenizer_method uncanonical and --strategy mean_only"
+    )
+    parser.add_argument(
+        '--window_len', type=int, default=512,
+        help="--architecture attention: length in bases of the windows the contigs are cut into. A contig gives one "
+             "positive pair per two windows, so only the contigs of at least twice this length are used"
+    )
+    parser.add_argument(
+        '--d_model', type=int, default=128, help='--architecture attention: size of the token embeddings'
+    )
+    parser.add_argument(
+        '--num_heads', type=int, default=4,
+        help='--architecture attention: number of attention heads. d_model must be a multiple of it, and the head size even'
+    )
+    parser.add_argument(
+        '--ffn_mult', type=int, default=2,
+        help='--architecture attention: the feedforward block of a transformer widens d_model by this factor'
+    )
+    parser.add_argument(
+        '--dropout', type=float, default=0.2, help='--architecture attention: dropout of the transformer blocks'
+    )
+    parser.add_argument(
+        '--rope_f_max', type=float, default=ROPE_F_MAX_CODON,
+        help="--architecture attention: angular frequency of the highest rotary band, in radians per token. The default "
+             "2*pi/3 puts it on the three base periodicity of a coding region; 1.0 gives the usual RoPE, whose bands "
+             "cannot reach that period"
+    )
+    parser.add_argument(
+        '--rope_base', type=float, default=0.,
+        help="--architecture attention: decay of the rotary bands over a head (0: spread them over the window, which "
+             "is about 240 for a window of 512 bases and a head of 32; the 10^4 of the language models would leave "
+             "more than half of the bands with a period longer than the window)"
     )
 
     parser.add_argument(
@@ -567,6 +1045,29 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+
+    ### Resolve and check the architecture dependent arguments
+    assert args.architecture in ARCHITECTURES, \
+        f"Unknown architecture: {args.architecture} (choose from {list(ARCHITECTURES)})"
+    # The defaults of 'num_layers' and 'activation' depend on the architecture: UncertainGen's one hidden sigmoid layer
+    # for the multilayer perceptron, and the usual two blocks with a GELU feedforward for the attention encoder
+    if args.num_layers is None:
+        args.num_layers = 2 if args.architecture == 'attention' else 1
+    if args.activation is None:
+        args.activation = 'gelu' if args.architecture == 'attention' else 'sigmoid'
+    if args.architecture == 'attention':
+        # Counting the canonical k-mers folds each k-mer onto its reverse complement, which is well defined for the
+        # counts but not for a sequence of tokens: reverse complementing a window reverses the order of its k-mers as
+        # well, so folding them one by one is neither the window nor its reverse complement.
+        assert args.tokenizer_method == 'uncanonical', (
+            f"--architecture attention needs --tokenizer_method uncanonical, not {args.tokenizer_method}: folding each "
+            f"k-mer onto its reverse complement is not well defined once the order of the k-mers is read."
+        )
+        # Only the mean encoder is built, so there is no covariance encoder for the other strategies to train
+        assert args.strategy == 'mean_only', (
+            f"--architecture attention needs --strategy mean_only, not {args.strategy}: it has no covariance encoder "
+            f"(use --architecture mlp to train one)."
+        )
 
     # Define the world size, i.e. total number of processes participating in the distributed training job
     world_size = None
@@ -603,7 +1104,23 @@ if __name__ == "__main__":
         print(f"\t- Checkpoint file: {args.checkpoint}")
     print(f"\t- Learning starting strategy: {args.strategy}")
     print(f"\t- Pair sampling: {args.sampling}")
-    print(f"\t- Hidden layers: {args.num_layers} x {args.hidden_dim} ({args.activation})")
+    print(f"\t- Architecture: {args.architecture}")
+    if args.architecture == 'attention':
+        token_num = args.window_len - args.k + 1
+        rope_base = args.rope_base if args.rope_base > 0 else rope_base_for_window(
+            token_num=token_num, f_max=args.rope_f_max, head_dim=args.d_model // args.num_heads
+        )
+        print(f"\t- Window length: {args.window_len} bases ({token_num} tokens)")
+        print(f"\t- Transformer blocks: {args.num_layers} x {args.d_model} ({args.num_heads} heads, "
+              f"feedforward x{args.ffn_mult}, {args.activation}, dropout {args.dropout})")
+        print(f"\t- RoPE: highest band {args.rope_f_max:.4f} rad/token (period {2 * math.pi / args.rope_f_max:.2f} bp), "
+              f"base {rope_base:.1f}")
+        if args.batch_size > 4096:
+            print(f"\t- Warning: the batch size is {args.batch_size}. Self-attention is quadratic in the window, so "
+                  f"the batches of the k-mer profile model are far too large here; a few hundred pairs is a more "
+                  f"usual value.")
+    else:
+        print(f"\t- Hidden layers: {args.num_layers} x {args.hidden_dim} ({args.activation})")
     if args.distributed:
         print(f"\t- Distributed training is activated with {world_size} GPUs")
     else:
@@ -614,24 +1131,38 @@ if __name__ == "__main__":
 
     ### Read the dataset and construct the tokenizer
     tokenizer = KmerTokenizer(k=args.k, counting_method = args.tokenizer_method)
-    training_dataset = PairDataset(
-        file_path=args.input, tokenizer=tokenizer, neg_sample_per_pos=args.neg_sample_per_pos,
-        input_type=args.input_type, max_contig_num=args.max_seq_num, seed=args.seed,
-        pair_sampling_strategy=args.sampling, min_contig_len=args.min_contig_len, kmer_pseudocount=args.kmer_pseudocount,
-    )
+    if args.architecture == 'attention':
+        # The attention encoder reads a window as a sequence of tokens, so the contigs are cut into windows of one
+        # length instead of being counted into one k-mer profile each
+        training_dataset = WindowDataset(
+            file_path=args.input, tokenizer=tokenizer, window_len=args.window_len,
+            neg_sample_per_pos=args.neg_sample_per_pos, input_type=args.input_type, max_contig_num=args.max_seq_num,
+            seed=args.seed, min_contig_len=args.min_contig_len,
+        )
+    else:
+        training_dataset = PairDataset(
+            file_path=args.input, tokenizer=tokenizer, neg_sample_per_pos=args.neg_sample_per_pos,
+            input_type=args.input_type, max_contig_num=args.max_seq_num, seed=args.seed,
+            pair_sampling_strategy=args.sampling, min_contig_len=args.min_contig_len, kmer_pseudocount=args.kmer_pseudocount,
+        )
 
     # The settings saved with the model, which the evaluation needs to embed the contigs as in training
     training_settings = {
         'k': args.k, 'kmer_counting_method': args.tokenizer_method, 'kmer_pseudocount': args.kmer_pseudocount,
         'loss_name': args.loss_name, 'strategy': args.strategy, 'sampling': args.sampling,
+        'architecture': args.architecture,
     }
+    if args.architecture == 'attention':
+        # The evaluation cuts a contig into windows of this length and averages their embeddings
+        training_settings['window_len'] = args.window_len
 
     # Define the arguments for the main worker function
     arguments = (
         world_size, args.distributed, training_dataset, args.output, args.checkpoint, args.out_dim, args.strategy,
         args.lr, args.epoch, args.batch_size, args.loss_name, args.loss_threshold, args.save_every,
         args.log_dir, args.seed, args.num_layers, args.hidden_dim, args.activation, args.lr_decay, bool(args.drop_last_batch),
-        training_settings,
+        training_settings, args.architecture, args.d_model, args.num_heads, args.ffn_mult, args.dropout,
+        args.rope_f_max, args.rope_base,
     )
     if args.distributed:
         torch.multiprocessing.spawn(main_worker, nprocs=world_size, join=True, args=arguments)
