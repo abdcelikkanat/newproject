@@ -477,16 +477,229 @@ class AttentionModel(torch.nn.Module):
         ], path)
 
 
+class SpectralEncoder(torch.nn.Module):
+    def __init__(
+            self, vocab_size:int, out_dim:int, max_positions:int, d_model:int, num_layers:int, hidden_dim:int,
+            activation:str, rope_f_max:float, rope_base:float, unk_token_id:int,
+    ):
+        """
+        The encoder of SpectralModel, which the arguments are documented on
+        """
+        super(SpectralEncoder, self).__init__()
+
+        assert d_model % 2 == 0, f"The rotations pair the coordinates, so d_model ({d_model}) must be even!"
+        assert activation in ACTIVATIONS, f"Unknown activation: {activation} (choose from {list(ACTIVATIONS)})"
+
+        self.__unk_token_id = unk_token_id
+        self.__band_num = d_model // 2
+
+        self.embedding = torch.nn.Embedding(vocab_size, d_model)
+        # The rotations are applied to the whole token embedding, there being no heads to split it between, so the
+        # bands are the d_model / 2 coordinate pairs
+        self.rope = RotaryPositionalEmbedding(
+            dim=d_model, max_positions=max_positions, f_max=rope_f_max, base=rope_base
+        )
+        # The head reads the band magnitudes. With no hidden layer it is affine, and an affine head commutes with the
+        # average over the windows of a fragment, so embedding the windows and averaging gives exactly the fragment
+        # embedding of the notes; a hidden layer breaks that, and the windows then have to be passed together.
+        layers, in_dim = [], self.__band_num
+        for _ in range(num_layers):
+            layers += [
+                torch.nn.Linear(in_dim, hidden_dim, dtype=torch.float),
+                torch.nn.BatchNorm1d(hidden_dim, dtype=torch.float),
+                ACTIVATIONS[activation](),
+                torch.nn.Dropout(0.2),
+            ]
+            in_dim = hidden_dim
+        layers.append(torch.nn.Linear(in_dim, out_dim, dtype=torch.float))
+        self.out = torch.nn.Sequential(*layers)
+
+    def band_magnitudes(self, tokens: torch.Tensor):
+        """
+        The magnitudes of the rotary bands of a batch of windows, i.e. |z_r| of the notes.
+
+        Averaging the rotated token embeddings is the discrete Fourier transform of the embedding sequence at the band
+        frequencies, so band r reports how much of projection r oscillates with the period of that band; with
+        f_max = 2*pi/3 the first band is the three base periodicity of a coding region. The magnitude is taken because
+        a shift of the window start turns the phase of every band but leaves the magnitudes alone, and a contig begins
+        wherever the assembler cut it.
+        Arguments:
+            tokens: The token ids of a batch of windows, a tensor of shape B x L
+        Returns:
+            The band magnitudes, a tensor of shape B x (d_model / 2)
+        """
+        # The UNK tokens are left out of the average, while every other token keeps its own position: dropping one
+        # from the sequence instead would shift all of the offsets after it and move the bands. A window of nothing
+        # but UNK keeps its first token, so that the average is not divided by zero.
+        keep = tokens != self.__unk_token_id
+        fully_unknown = ~keep.any(dim=1)
+        if bool(fully_unknown.any()):
+            keep = keep.clone()
+            keep[fully_unknown, 0] = True
+
+        # Embed the tokens and rotate each of them by its position
+        x = self.embedding(tokens)
+        x = self.rope(x.unsqueeze(1)).squeeze(1)
+
+        # Average over the tokens, then read the magnitude of each band out of the two halves it is held in
+        mask = keep.unsqueeze(-1).to(x.dtype)
+        z = (x * mask).sum(dim=1) / mask.sum(dim=1)
+        half = self.__band_num
+
+        return torch.sqrt(z[:, :half] ** 2 + z[:, half:] ** 2 + 1e-12)
+
+    def forward(self, tokens: torch.Tensor):
+        """
+        Arguments:
+            tokens: The token ids of a batch of windows (B x L), or of the windows of a batch of fragments
+                (B x J x L), whose band magnitudes are averaged over the J windows before the head
+        Returns:
+            One embedding per window or per fragment, a tensor of shape B x out_dim
+        """
+        if tokens.dim() == 3:
+            batch_num, window_num, token_num = tokens.shape
+            magnitudes = self.band_magnitudes(tokens.reshape(batch_num * window_num, token_num))
+            magnitudes = magnitudes.reshape(batch_num, window_num, -1).mean(dim=1)
+        else:
+            magnitudes = self.band_magnitudes(tokens)
+
+        return self.out(magnitudes)
+
+
+class SpectralModel(torch.nn.Module):
+    def __init__(
+            self, vocab_size:int, max_positions:int, out_dim:int=256, seed:int=0, num_layers:int=0, d_model:int=128,
+            hidden_dim:int=512, activation:str="gelu", rope_f_max:float=ROPE_F_MAX_CODON, rope_base:float=0.,
+            unk_token_id:int=None,
+        ):
+        """
+        Rotary positional embeddings over the k-mers of a window without the attention mechanism: the token embeddings
+        are rotated by their positions and averaged, which is their discrete Fourier transform at the band
+        frequencies, and the band magnitudes are read by a head (see the notes of the papers repository).
+
+        The average of the rotated embeddings costs O(L) in the tokens of a window against the O(L^2) of
+        self-attention, and at a frequency of zero it is the mean of the token embeddings, i.e. the linear map of the
+        k-mer profile the multilayer perceptron reads. The model is therefore the k-mer profile model extended by the
+        order of the k-mers, and it is measured against it.
+
+        Only the mean encoder is built, as for AttentionModel, so 'forward' returns a tuple of one tensor and the
+        training needs --strategy mean_only.
+        Arguments:
+            vocab_size: Number of token ids, i.e. 4^k + 1 with the UNK token
+            max_positions: Number of tokens of a window, i.e. window_len - k + 1
+            out_dim: Size of the embedding
+            seed: Seed of the initialization
+            num_layers: Hidden layers of the head over the band magnitudes (0: an affine head, which commutes with the
+                average over the windows of a fragment)
+            d_model: Size of the token embeddings, holding d_model / 2 rotary bands
+            hidden_dim: Size of the hidden layers of the head, used only if num_layers > 0
+            activation: Activation of the hidden layers of the head
+            rope_f_max: Angular frequency of the highest band in radians per token (ROPE_F_MAX_CODON: the codon period)
+            rope_base: Decay of the bands (0: the base that spreads them over the window)
+            unk_token_id: The token of the k-mers holding a non-standard nucleotide (None: the last one)
+        """
+        super(SpectralModel, self).__init__()
+
+        self.__vocab_size = vocab_size
+        self.__max_positions = max_positions
+        self.__out_dim = out_dim
+        self.__seed = seed
+        self.__num_layers = num_layers
+        self.__d_model = d_model
+        self.__hidden_dim = hidden_dim
+        self.__activation = activation
+        self.__rope_f_max = rope_f_max
+        self.__unk_token_id = vocab_size - 1 if unk_token_id is None else unk_token_id
+        # The base that spreads the bands over the window, the rotations covering the whole token embedding here
+        self.__rope_base = rope_base if rope_base > 0 else rope_base_for_window(
+            token_num=max_positions, f_max=rope_f_max, head_dim=d_model
+        )
+
+        set_seed(self.__seed)
+
+        # The encoder is named 'mean_encoder' as in Model, so that the training loop finds it
+        self.mean_encoder = SpectralEncoder(
+            vocab_size=vocab_size, out_dim=out_dim, max_positions=max_positions, d_model=d_model,
+            num_layers=num_layers, hidden_dim=hidden_dim, activation=activation, rope_f_max=rope_f_max,
+            rope_base=self.__rope_base, unk_token_id=self.__unk_token_id,
+        )
+
+    def forward(self, input: torch.Tensor):
+        """
+        Forward pass
+        Arguments:
+            input: The token ids of a batch of windows (B x L) or of fragments (B x J x L)
+        Returns:
+            A tuple of one tensor, the embeddings
+        """
+        return (self.mean_encoder(input),)
+
+    def get_vocab_size(self):
+        return self.__vocab_size
+
+    def get_max_positions(self):
+        return self.__max_positions
+
+    def get_out_dim(self):
+        return self.__out_dim
+
+    def get_seed(self):
+        return self.__seed
+
+    def get_num_layers(self):
+        return self.__num_layers
+
+    def get_d_model(self):
+        return self.__d_model
+
+    def get_hidden_dim(self):
+        return self.__hidden_dim
+
+    def get_activation(self):
+        return self.__activation
+
+    def get_rope_f_max(self):
+        return self.__rope_f_max
+
+    def get_rope_base(self):
+        return self.__rope_base
+
+    def get_unk_token_id(self):
+        return self.__unk_token_id
+
+    def save(self, path:str, training_settings:dict=None):
+        """
+        Save the model as [kwargs, state_dict, training_settings], as Model.save does
+        """
+        torch.save([
+            {'vocab_size': self.get_vocab_size(), 'max_positions': self.get_max_positions(),
+             'out_dim': self.get_out_dim(), 'seed': self.get_seed(), 'num_layers': self.get_num_layers(),
+             'd_model': self.get_d_model(), 'hidden_dim': self.get_hidden_dim(),
+             'activation': self.get_activation(), 'rope_f_max': self.get_rope_f_max(),
+             'rope_base': self.get_rope_base(), 'unk_token_id': self.get_unk_token_id()},
+            self.state_dict(),
+            {**(training_settings or {}), 'architecture': 'spectral'},
+        ], path)
+
+
 # The architectures a saved model can hold. The models saved before this fall back to 'mlp', the only one there was.
-ARCHITECTURES = {'mlp': Model, 'attention': AttentionModel}
+ARCHITECTURES = {'mlp': Model, 'attention': AttentionModel, 'spectral': SpectralModel}
+
+# The architectures that read a window as a sequence of tokens, so that the contigs are cut into windows for training
+# and for binning instead of being counted into one k-mer profile each
+WINDOW_ARCHITECTURES = ('attention', 'spectral')
 
 
-def embed_sequence_windows(model: AttentionModel, tokenizer: KmerTokenizer, seq: str, window_len: int, device=None):
+def embed_sequence_windows(model, tokenizer: KmerTokenizer, seq: str, window_len: int, device=None):
     """
-    Embed a sequence with an attention encoder, which reads windows of one length while the binning needs one
-    embedding per contig: the sequence is cut into windows of 'window_len' bases, as in training, and the embeddings of
-    the windows are averaged. The encoder is thus trained on single windows and applied to an average over them, which
-    is worth keeping in mind when reporting the results (see notes/attention_model.tex).
+    Embed a sequence with an encoder that reads windows of one length (AttentionModel or SpectralModel), while the
+    binning needs one embedding per contig: the sequence is cut into windows of 'window_len' bases, as in training,
+    and the embeddings of the windows are averaged.
+
+    For AttentionModel the encoder is thus trained on single windows and applied to an average over them, which is
+    worth keeping in mind when reporting the results (see notes/attention_model.tex). For SpectralModel with an affine
+    head (num_layers=0) there is no such asymmetry: the head commutes with the average, so averaging the window
+    embeddings is exactly the fragment embedding, the average of the band magnitudes read by the head.
 
     The bases that do not fill a window are split between the two ends of the sequence, as WindowDataset does. A
     sequence shorter than one window is read as a single window padded with UNK tokens, which the encoder leaves out of
@@ -823,6 +1036,14 @@ def build_model(architecture:str, training_dataset, out_dim:int, seed:int, num_l
             unk_token_id=training_dataset.get_vocab_size() - 1,
         )
 
+    if architecture == 'spectral':
+        return SpectralModel(
+            vocab_size=training_dataset.get_vocab_size(), max_positions=training_dataset.get_token_num(),
+            out_dim=out_dim, seed=seed, num_layers=num_layers, d_model=d_model, hidden_dim=hidden_dim,
+            activation=activation, rope_f_max=rope_f_max, rope_base=rope_base,
+            unk_token_id=training_dataset.get_vocab_size() - 1,
+        )
+
     return Model(
         input_dim=training_dataset.get_input_feature_dim(), out_dim=out_dim, seed=seed, num_layers=num_layers,
         hidden_dim=hidden_dim, activation=activation,
@@ -970,8 +1191,9 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         '--num_layers', type=int, default=None,
-        help="Number of hidden layers of the encoders, or of transformer blocks with --architecture attention "
-             "(default: 1, UncertainGen; SemiBin2: 2; attention: 2)"
+        help="Number of hidden layers of the encoders, of transformer blocks with --architecture attention, or of "
+             "hidden layers of the head over the band magnitudes with --architecture spectral "
+             "(default: 1, UncertainGen; SemiBin2: 2; attention: 2; spectral: 0, an affine head)"
     )
     parser.add_argument(
         '--hidden_dim', type=int, default=512, help='Size of the hidden layers (SemiBin2: 512). Not used by --architecture attention'
@@ -986,9 +1208,12 @@ if __name__ == "__main__":
     ### The attention encoder (see notes/attention_model.tex)
     parser.add_argument(
         '--architecture', type=str, default="mlp",
-        help="Encoder to train: 'mlp' (UncertainGen, a multilayer perceptron over the k-mer counts) or 'attention' "
-             "(a transformer over the k-mers of a window, numbered with stride 1 and kept in their order). The "
-             "attention encoder needs --tokenizer_method uncanonical and --strategy mean_only"
+        help="Encoder to train: 'mlp' (UncertainGen, a multilayer perceptron over the k-mer counts), 'attention' "
+             "(a transformer over the k-mers of a window, numbered with stride 1 and kept in their order) or "
+             "'spectral' (the same rotary embeddings without the attention: the token embeddings are rotated by "
+             "their positions and averaged, which is their Fourier transform at the band frequencies, and the band "
+             "magnitudes are read by a head; O(L) in the window instead of O(L^2)). 'attention' and 'spectral' need "
+             "--tokenizer_method uncanonical and --strategy mean_only"
     )
     parser.add_argument(
         '--window_len', type=int, default=512,
@@ -996,7 +1221,8 @@ if __name__ == "__main__":
              "positive pair per two windows, so only the contigs of at least twice this length are used"
     )
     parser.add_argument(
-        '--d_model', type=int, default=128, help='--architecture attention: size of the token embeddings'
+        '--d_model', type=int, default=128,
+        help='--architecture attention or spectral: size of the token embeddings (spectral holds d_model / 2 bands)'
     )
     parser.add_argument(
         '--num_heads', type=int, default=4,
@@ -1052,21 +1278,22 @@ if __name__ == "__main__":
     # The defaults of 'num_layers' and 'activation' depend on the architecture: UncertainGen's one hidden sigmoid layer
     # for the multilayer perceptron, and the usual two blocks with a GELU feedforward for the attention encoder
     if args.num_layers is None:
-        args.num_layers = 2 if args.architecture == 'attention' else 1
+        # The spectral head is affine by default, so that it commutes with the average over the windows of a contig
+        args.num_layers = {'attention': 2, 'spectral': 0}.get(args.architecture, 1)
     if args.activation is None:
-        args.activation = 'gelu' if args.architecture == 'attention' else 'sigmoid'
-    if args.architecture == 'attention':
+        args.activation = 'sigmoid' if args.architecture == 'mlp' else 'gelu'
+    if args.architecture in WINDOW_ARCHITECTURES:
         # Counting the canonical k-mers folds each k-mer onto its reverse complement, which is well defined for the
         # counts but not for a sequence of tokens: reverse complementing a window reverses the order of its k-mers as
         # well, so folding them one by one is neither the window nor its reverse complement.
         assert args.tokenizer_method == 'uncanonical', (
-            f"--architecture attention needs --tokenizer_method uncanonical, not {args.tokenizer_method}: folding each "
-            f"k-mer onto its reverse complement is not well defined once the order of the k-mers is read."
+            f"--architecture {args.architecture} needs --tokenizer_method uncanonical, not {args.tokenizer_method}: "
+            f"folding each k-mer onto its reverse complement is not well defined once the order of the k-mers is read."
         )
         # Only the mean encoder is built, so there is no covariance encoder for the other strategies to train
         assert args.strategy == 'mean_only', (
-            f"--architecture attention needs --strategy mean_only, not {args.strategy}: it has no covariance encoder "
-            f"(use --architecture mlp to train one)."
+            f"--architecture {args.architecture} needs --strategy mean_only, not {args.strategy}: it has no "
+            f"covariance encoder (use --architecture mlp to train one)."
         )
 
     # Define the world size, i.e. total number of processes participating in the distributed training job
@@ -1119,6 +1346,18 @@ if __name__ == "__main__":
             print(f"\t- Warning: the batch size is {args.batch_size}. Self-attention is quadratic in the window, so "
                   f"the batches of the k-mer profile model are far too large here; a few hundred pairs is a more "
                   f"usual value.")
+    elif args.architecture == 'spectral':
+        token_num = args.window_len - args.k + 1
+        rope_base = args.rope_base if args.rope_base > 0 else rope_base_for_window(
+            token_num=token_num, f_max=args.rope_f_max, head_dim=args.d_model
+        )
+        head = (f"{args.num_layers} x {args.hidden_dim} ({args.activation})" if args.num_layers > 0
+                else "affine, which commutes with the average over the windows")
+        print(f"\t- Window length: {args.window_len} bases ({token_num} tokens)")
+        print(f"\t- Token embeddings: {args.d_model} ({args.d_model // 2} rotary bands)")
+        print(f"\t- Head over the band magnitudes: {head}")
+        print(f"\t- RoPE: highest band {args.rope_f_max:.4f} rad/token (period {2 * math.pi / args.rope_f_max:.2f} bp), "
+              f"base {rope_base:.1f}")
     else:
         print(f"\t- Hidden layers: {args.num_layers} x {args.hidden_dim} ({args.activation})")
     if args.distributed:
@@ -1131,9 +1370,9 @@ if __name__ == "__main__":
 
     ### Read the dataset and construct the tokenizer
     tokenizer = KmerTokenizer(k=args.k, counting_method = args.tokenizer_method)
-    if args.architecture == 'attention':
-        # The attention encoder reads a window as a sequence of tokens, so the contigs are cut into windows of one
-        # length instead of being counted into one k-mer profile each
+    if args.architecture in WINDOW_ARCHITECTURES:
+        # These encoders read a window as a sequence of tokens, so the contigs are cut into windows of one length
+        # instead of being counted into one k-mer profile each
         training_dataset = WindowDataset(
             file_path=args.input, tokenizer=tokenizer, window_len=args.window_len,
             neg_sample_per_pos=args.neg_sample_per_pos, input_type=args.input_type, max_contig_num=args.max_seq_num,
@@ -1152,7 +1391,7 @@ if __name__ == "__main__":
         'loss_name': args.loss_name, 'strategy': args.strategy, 'sampling': args.sampling,
         'architecture': args.architecture,
     }
-    if args.architecture == 'attention':
+    if args.architecture in WINDOW_ARCHITECTURES:
         # The evaluation cuts a contig into windows of this length and averages their embeddings
         training_settings['window_len'] = args.window_len
 

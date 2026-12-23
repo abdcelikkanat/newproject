@@ -4,7 +4,7 @@ import argparse
 import numpy as np
 import pandas as pd
 import torch
-from src.model import load_model, embed_sequence_windows
+from src.model import load_model, embed_sequence_windows, WINDOW_ARCHITECTURES
 from src.tokenizer import KmerTokenizer
 from sklearn.cluster import DBSCAN
 from sklearn.neighbors import kneighbors_graph, sort_graph_by_row_values
@@ -53,15 +53,15 @@ def load_model_and_tokenizer(args):
     kmer_pseudocount, distance = settings['kmer_pseudocount'], settings['distance']
 
     # The architecture, which the command line cannot override since the saved weights belong to one of them, and the
-    # window length the attention encoder was trained with (see embed_sequence_windows)
+    # window length the encoder was trained with if it reads windows (see embed_sequence_windows)
     settings['architecture'] = training_settings.get('architecture', 'mlp')
     print(f"\t- architecture: {settings['architecture']}")
-    if settings['architecture'] == 'attention':
+    if settings['architecture'] in WINDOW_ARCHITECTURES:
         settings['window_len'] = training_settings.get('window_len')
         if settings['window_len'] is None:
             raise ValueError(
-                f"{args.model_path} holds an attention encoder but does not record the window length it was trained "
-                f"with, so the contigs cannot be cut as in training."
+                f"{args.model_path} holds a {settings['architecture']} encoder but does not record the window length "
+                f"it was trained with, so the contigs cannot be cut as in training."
             )
         print(f"\t- window_len: {settings['window_len']}")
 
@@ -118,9 +118,9 @@ def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, ar
             contig_names.append(contig_name)
             contig_lens.append(len(seq))
             contig_seqs[contig_name] = seq
-            if architecture == 'attention':
-                # The attention encoder reads windows of one length, so the contig is cut into windows as in training
-                # and the embeddings of the windows are averaged
+            if architecture in WINDOW_ARCHITECTURES:
+                # These encoders read windows of one length, so the contig is cut into windows as in training and the
+                # embeddings of the windows are averaged
                 contig_embs.append(embed_sequence_windows(
                     model=model, tokenizer=tokenizer, seq=seq, window_len=window_len
                 ))
@@ -371,13 +371,13 @@ if __name__ == "__main__":
     # Load the model and the settings it was trained with, which both tasks embed the sequences with
     model, tokenizer, settings = load_model_and_tokenizer(args)
 
-    if args.task == "dnaberts" and settings["architecture"] == "attention":
-        # species_binning embeds the sequences through the mean and the covariance encoders, which the attention
-        # encoder does not have, and the sequences of that benchmark are of one length anyway, so they would be read
-        # as windows rather than cut into them
+    if args.task == "dnaberts" and settings["architecture"] in WINDOW_ARCHITECTURES:
+        # species_binning embeds the sequences through the mean and the covariance encoders, which these encoders do
+        # not have, and the sequences of that benchmark are of one length anyway, so they would be read as windows
+        # rather than cut into them
         parser.error(
-            "the 'dnaberts' task does not support --architecture attention yet: it embeds the sequences through both "
-            "encoders, and the attention encoder has no covariance encoder."
+            f"the 'dnaberts' task does not support --architecture {settings['architecture']} yet: it embeds the "
+            f"sequences through both encoders, and this encoder has no covariance encoder."
         )
 
     if args.task == "dnaberts":
