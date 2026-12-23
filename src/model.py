@@ -843,13 +843,74 @@ def set_encoder_modes(model, mean_training: bool, cov_training: bool):
         model.cov_encoder.train(cov_training)
 
 
-def train_batch(model, criterion, optimizer, left_kmers: torch.Tensor, right_kmers: torch.Tensor, labels: torch.Tensor):
+def in_batch_pairs(left_embs, right_embs, neg_per_pos: int, generator: torch.Generator = None):
+    """
+    Build the pairs of a batch out of the embeddings already computed, instead of encoding a fragment again for every
+    negative pair it takes part in.
+
+    The loss reads embeddings only, so the B fragments on each side of a batch of B positive pairs give B positive
+    pairs and up to B*(B-1) negative ones at the cost of 2B encodings. Encoding dominates here, a fragment being the
+    windows it is cut into, so this is what makes a large 'neg_sample_per_pos' affordable: it no longer multiplies
+    the work of an epoch, it only adds rows to the loss. The dataset must then give positive pairs only.
+
+    The embeddings are gathered rather than recomputed, so a fragment used by several pairs is one node of the graph
+    and the gradients of its uses are summed, which is the point.
+    Arguments:
+        left_embs: The embeddings of the left fragments, a tuple as the models return (B x out_dim each)
+        right_embs: The embeddings of the right fragments, the same
+        neg_per_pos: Negative pairs per positive pair. A negative pair takes its two fragments from two different
+            pairs of the batch, so at most B-1 of them are available and the count is capped there.
+        generator: Generator of the negative pairs
+    Returns:
+        The left and the right embeddings of the pairs, and their labels (1: positive, 0: negative)
+    """
+    batch_num = left_embs[0].shape[0]
+    assert batch_num > 1, "In-batch negative pairs need a batch of at least two positive pairs!"
+
+    # The positive pairs: the two fragments of one pair
+    left_indices = torch.arange(batch_num, device=left_embs[0].device)
+    right_indices = left_indices
+
+    negative_num = min(neg_per_pos, batch_num - 1)
+    if negative_num > 0:
+        # For each left fragment, 'negative_num' right fragments of the other pairs: an offset of 1 or more wrapped
+        # around, as PairDataset draws its 'semibin2' negatives, so that a pair is never matched with itself
+        left_negative = left_indices.repeat_interleave(negative_num)
+        offsets = torch.randint(
+            batch_num - 1, (batch_num * negative_num,), generator=generator, device=left_embs[0].device
+        )
+        right_negative = (left_negative + 1 + offsets) % batch_num
+
+        left_indices = torch.cat((left_indices, left_negative))
+        right_indices = torch.cat((right_indices, right_negative))
+
+    labels = torch.cat((
+        torch.ones(batch_num, device=left_embs[0].device),
+        torch.zeros(batch_num * negative_num, device=left_embs[0].device),
+    ))
+
+    return (
+        tuple(emb[left_indices] for emb in left_embs),
+        tuple(emb[right_indices] for emb in right_embs),
+        labels,
+    )
+
+
+def train_batch(model, criterion, optimizer, left_kmers: torch.Tensor, right_kmers: torch.Tensor, labels: torch.Tensor,
+                in_batch_neg: int = 0, generator: torch.Generator = None):
     # Zero your gradients since PyTorch accumulates gradients on subsequent backward passes.
     optimizer.zero_grad()
 
     # Get the embeddings
     left_embs = model.forward(left_kmers)
     right_embs = model.forward(right_kmers)
+
+    # The negative pairs are built out of these embeddings rather than encoded again, the dataset having given
+    # positive pairs only (see in_batch_pairs)
+    if in_batch_neg > 0:
+        left_embs, right_embs, labels = in_batch_pairs(
+            left_embs, right_embs, neg_per_pos=in_batch_neg, generator=generator
+        )
 
     # Compute the loss and backpropagate
     batch_loss = criterion(left_embs, right_embs, labels)
@@ -860,7 +921,8 @@ def train_batch(model, criterion, optimizer, left_kmers: torch.Tensor, right_kme
 
     return batch_loss
 
-def train_single_epoch(device, model, criterion, optimizer, data_loader):
+def train_single_epoch(device, model, criterion, optimizer, data_loader, in_batch_neg: int = 0,
+                       generator: torch.Generator = None):
 
     epoch_loss = 0.
     for data in data_loader:
@@ -877,7 +939,8 @@ def train_single_epoch(device, model, criterion, optimizer, data_loader):
         # Run the training for the current batch
         batch_loss = train_batch(
             model=model, criterion=criterion, optimizer=optimizer,
-            left_kmers=left_kmers, right_kmers=right_kmers, labels=labels
+            left_kmers=left_kmers, right_kmers=right_kmers, labels=labels,
+            in_batch_neg=in_batch_neg, generator=generator,
         )
 
         # Get the epoch loss for reporting (as a number, so that the computation graphs of the batches are not kept)
@@ -890,7 +953,8 @@ def train_single_epoch(device, model, criterion, optimizer, data_loader):
 
 def train(
         device, distributed, model, strategy, lr, loss_name, loss_threshold, data_loader, epoch_num: int, save_every:int,
-        output_path, summary_writer, lr_decay: float = 1.0, training_settings: dict = None
+        output_path, summary_writer, lr_decay: float = 1.0, training_settings: dict = None,
+        in_batch_neg: int = 0, seed: int = 0,
 ):
     # Check the strategy name
     assert strategy in ["sequential", "mean_only", "cov_only", "together"], f"Unknown strategy name: {strategy}"
@@ -908,6 +972,9 @@ def train(
     # Whether the dataset draws new pairs at each epoch: 'semibin2' sampling does, as SemiBin2 does, and WindowDataset
     # also draws the windows of the positive pairs again
     resample_negatives = data_loader.dataset.resamples_pairs_each_epoch()
+
+    # The generator of the in-batch negative pairs, if they are used (see in_batch_pairs)
+    negative_generator = torch.Generator(device=device).manual_seed(seed) if in_batch_neg > 0 else None
 
     def make_scheduler(optimizer):
         # Multiply the learning rate by lr_decay after each epoch (SemiBin2: 0.9, 1.0: no decay).
@@ -992,7 +1059,8 @@ def train(
         # Run the training for the current epoch
         init_time = time.time()
         loss = train_single_epoch(
-            device=device, model=model, criterion=criterion, optimizer=optimizer, data_loader=data_loader
+            device=device, model=model, criterion=criterion, optimizer=optimizer, data_loader=data_loader,
+            in_batch_neg=in_batch_neg, generator=negative_generator,
         )
         if scheduler is not None:
             scheduler.step()
@@ -1072,7 +1140,7 @@ def main_worker(
         save_every: int, log_dir:str, seed: int, num_layers: int = 1, hidden_dim: int = 512,
         activation: str = "sigmoid", lr_decay: float = 1.0, drop_last_batch: bool = False, training_settings: dict = None,
         architecture: str = "mlp", d_model: int = 128, num_heads: int = 4, ffn_mult: int = 2, dropout: float = 0.2,
-        rope_f_max: float = ROPE_F_MAX_CODON, rope_base: float = 0.,
+        rope_f_max: float = ROPE_F_MAX_CODON, rope_base: float = 0., in_batch_neg: int = 0,
 ):
     ### Initialize the device
     if distributed:
@@ -1123,7 +1191,7 @@ def main_worker(
         device=device, distributed=distributed, model=model, strategy=strategy, lr=lr, loss_name=loss_name,
         loss_threshold=loss_threshold, data_loader=training_loader, epoch_num=epoch_num, save_every=save_every,
         output_path=output_path, summary_writer=summary_writer, lr_decay=lr_decay,
-        training_settings=training_settings,
+        training_settings=training_settings, in_batch_neg=in_batch_neg, seed=seed,
     )
 
     # Close the summary writer
@@ -1250,6 +1318,13 @@ if __name__ == "__main__":
              "and is far slower). The default of 32 is 16384 bases, above the median half of these assemblies"
     )
     parser.add_argument(
+        '--in_batch_negatives', type=int, default=None,
+        help="Build the negative pairs out of the embeddings of a batch instead of encoding a fragment again for "
+             "every negative pair it takes part in (0: no, 1: yes). The dataset then gives positive pairs only, and "
+             "--neg_sample_per_pos becomes the negatives drawn per positive inside a batch, capped at --batch_size "
+             "minus one. Default: on with --pairing half, where encoding a fragment is the whole cost, off otherwise"
+    )
+    parser.add_argument(
         '--d_model', type=int, default=128,
         help='--architecture attention or spectral: size of the token embeddings (spectral holds d_model / 2 bands)'
     )
@@ -1314,6 +1389,14 @@ if __name__ == "__main__":
     if args.pairing is None:
         args.pairing = 'half' if args.architecture == 'spectral' else 'window'
     assert args.pairing in ('window', 'half'), f"Unknown pairing: {args.pairing} (choose from 'window', 'half')"
+    if args.in_batch_negatives is None:
+        args.in_batch_negatives = 1 if args.pairing == 'half' else 0
+    if args.in_batch_negatives:
+        assert args.batch_size > 1, "--in_batch_negatives needs a batch of at least two positive pairs"
+        if args.neg_sample_per_pos > args.batch_size - 1:
+            print(f"\t- Warning: --neg_sample_per_pos {args.neg_sample_per_pos} is above --batch_size minus one, so "
+                  f"only {args.batch_size - 1} negative pairs per positive are available inside a batch. Raise "
+                  f"--batch_size to reach the asked count.")
     if args.pairing == 'half':
         # AttentionEncoder reads one window at a time, and self-attention over a whole half does not fit in memory,
         # which is what the spectral encoder was written for
@@ -1395,6 +1478,7 @@ if __name__ == "__main__":
         print(f"\t- Window length: {args.window_len} bases ({token_num} tokens)")
         print(f"\t- Token embeddings: {args.d_model} ({args.d_model // 2} rotary bands)")
         print(f"\t- Head over the band magnitudes: {head}")
+        print(f"\t- Negative pairs: {'drawn inside the batch' if args.in_batch_negatives else 'encoded as pairs'}")
         print(f"\t- Positive pair: {'the two halves of a contig' if args.pairing == 'half' else 'two windows'}"
               + (f", each read through at most {args.windows_per_half} windows" if args.pairing == 'half'
                  and args.windows_per_half > 0 else ""))
@@ -1417,7 +1501,9 @@ if __name__ == "__main__":
         # that every base of it enters its embedding
         training_dataset = HalfDataset(
             file_path=args.input, tokenizer=tokenizer, window_len=args.window_len,
-            neg_sample_per_pos=args.neg_sample_per_pos, input_type=args.input_type, max_contig_num=args.max_seq_num,
+            # The negatives are drawn inside the batch then, so the dataset gives positive pairs only
+            neg_sample_per_pos=0 if args.in_batch_negatives else args.neg_sample_per_pos,
+            input_type=args.input_type, max_contig_num=args.max_seq_num,
             seed=args.seed, min_contig_len=args.min_contig_len, windows_per_half=args.windows_per_half,
         )
     elif args.architecture in WINDOW_ARCHITECTURES:
@@ -1445,6 +1531,7 @@ if __name__ == "__main__":
         # The evaluation cuts a contig into windows of this length and averages their embeddings
         training_settings['window_len'] = args.window_len
         training_settings['pairing'] = args.pairing
+        training_settings['in_batch_negatives'] = bool(args.in_batch_negatives)
 
     # Define the arguments for the main worker function
     arguments = (
@@ -1452,7 +1539,7 @@ if __name__ == "__main__":
         args.lr, args.epoch, args.batch_size, args.loss_name, args.loss_threshold, args.save_every,
         args.log_dir, args.seed, args.num_layers, args.hidden_dim, args.activation, args.lr_decay, bool(args.drop_last_batch),
         training_settings, args.architecture, args.d_model, args.num_heads, args.ffn_mult, args.dropout,
-        args.rope_f_max, args.rope_base,
+        args.rope_f_max, args.rope_base, args.neg_sample_per_pos if args.in_batch_negatives else 0,
     )
     if args.distributed:
         torch.multiprocessing.spawn(main_worker, nprocs=world_size, join=True, args=arguments)
