@@ -14,6 +14,7 @@ from src.utils import set_seed
 from src.tokenizer import KmerTokenizer
 from src.pairdataset import PairDataset
 from src.windowdataset import WindowDataset
+from src.halfdataset import HalfDataset
 
 
 # Activations of the hidden layers: UncertainGen uses Sigmoid, SemiBin2 uses LeakyReLU. 'gelu' is the usual activation
@@ -559,7 +560,18 @@ class SpectralEncoder(torch.nn.Module):
         if tokens.dim() == 3:
             batch_num, window_num, token_num = tokens.shape
             magnitudes = self.band_magnitudes(tokens.reshape(batch_num * window_num, token_num))
-            magnitudes = magnitudes.reshape(batch_num, window_num, -1).mean(dim=1)
+            magnitudes = magnitudes.reshape(batch_num, window_num, -1)
+
+            # A slot that a fragment does not fill is a window of nothing but UNK (HalfDataset pads the halves of a
+            # batch to one width), which carries nothing and is left out of the average. A fragment whose windows are
+            # all of that kind keeps its first one, so that the average is not divided by zero.
+            used = (tokens != self.__unk_token_id).any(dim=-1)
+            empty = ~used.any(dim=1)
+            if bool(empty.any()):
+                used = used.clone()
+                used[empty, 0] = True
+            weight = used.unsqueeze(-1).to(magnitudes.dtype)
+            magnitudes = (magnitudes * weight).sum(dim=1) / weight.sum(dim=1)
         else:
             magnitudes = self.band_magnitudes(tokens)
 
@@ -854,8 +866,12 @@ def train_single_epoch(device, model, criterion, optimizer, data_loader):
     for data in data_loader:
 
         left_kmers, right_kmers, labels = data
-        left_kmers = left_kmers.reshape(-1, left_kmers.shape[-1]).to(device)
-        right_kmers = right_kmers.reshape(-1, right_kmers.shape[-1]).to(device)
+        # A dataset of fragments (HalfDataset) gives the windows of each one, B x J x L, which the encoder averages
+        # over itself: only the features or the windows of a dataset of single fragments are flattened to B x L
+        left_kmers = (left_kmers if left_kmers.dim() == 3 else left_kmers.reshape(-1, left_kmers.shape[-1])).to(device)
+        right_kmers = (
+            right_kmers if right_kmers.dim() == 3 else right_kmers.reshape(-1, right_kmers.shape[-1])
+        ).to(device)
         labels = labels.reshape(-1).to(device)
 
         # Run the training for the current batch
@@ -1221,6 +1237,19 @@ if __name__ == "__main__":
              "positive pair per two windows, so only the contigs of at least twice this length are used"
     )
     parser.add_argument(
+        '--pairing', type=str, default=None,
+        help="What a positive pair is, for the encoders that read windows: 'window' pairs a single window of a "
+             "contig with another single window of it (the only one --architecture attention supports), 'half' "
+             "pairs the two halves of a contig as the k-mer profile model does, each half read through its windows. "
+             "Default: 'half' for --architecture spectral, 'window' for attention"
+    )
+    parser.add_argument(
+        '--windows_per_half', type=int, default=32,
+        help="--pairing half: the most windows a half is read through, drawn again at each epoch, one from each of "
+             "that many equal blocks of the half (0: every window, which pads every half in a batch to the longest "
+             "and is far slower). The default of 32 is 16384 bases, above the median half of these assemblies"
+    )
+    parser.add_argument(
         '--d_model', type=int, default=128,
         help='--architecture attention or spectral: size of the token embeddings (spectral holds d_model / 2 bands)'
     )
@@ -1282,6 +1311,16 @@ if __name__ == "__main__":
         args.num_layers = {'attention': 2, 'spectral': 0}.get(args.architecture, 1)
     if args.activation is None:
         args.activation = 'sigmoid' if args.architecture == 'mlp' else 'gelu'
+    if args.pairing is None:
+        args.pairing = 'half' if args.architecture == 'spectral' else 'window'
+    assert args.pairing in ('window', 'half'), f"Unknown pairing: {args.pairing} (choose from 'window', 'half')"
+    if args.pairing == 'half':
+        # AttentionEncoder reads one window at a time, and self-attention over a whole half does not fit in memory,
+        # which is what the spectral encoder was written for
+        assert args.architecture == 'spectral', (
+            f"--pairing half needs --architecture spectral, not {args.architecture}: only that encoder reads the "
+            f"windows of a fragment together."
+        )
     if args.architecture in WINDOW_ARCHITECTURES:
         # Counting the canonical k-mers folds each k-mer onto its reverse complement, which is well defined for the
         # counts but not for a sequence of tokens: reverse complementing a window reverses the order of its k-mers as
@@ -1356,6 +1395,9 @@ if __name__ == "__main__":
         print(f"\t- Window length: {args.window_len} bases ({token_num} tokens)")
         print(f"\t- Token embeddings: {args.d_model} ({args.d_model // 2} rotary bands)")
         print(f"\t- Head over the band magnitudes: {head}")
+        print(f"\t- Positive pair: {'the two halves of a contig' if args.pairing == 'half' else 'two windows'}"
+              + (f", each read through at most {args.windows_per_half} windows" if args.pairing == 'half'
+                 and args.windows_per_half > 0 else ""))
         print(f"\t- RoPE: highest band {args.rope_f_max:.4f} rad/token (period {2 * math.pi / args.rope_f_max:.2f} bp), "
               f"base {rope_base:.1f}")
     else:
@@ -1370,7 +1412,15 @@ if __name__ == "__main__":
 
     ### Read the dataset and construct the tokenizer
     tokenizer = KmerTokenizer(k=args.k, counting_method = args.tokenizer_method)
-    if args.architecture in WINDOW_ARCHITECTURES:
+    if args.pairing == 'half':
+        # The two halves of a contig are the positive pair, each half read through the windows it is cut into, so
+        # that every base of it enters its embedding
+        training_dataset = HalfDataset(
+            file_path=args.input, tokenizer=tokenizer, window_len=args.window_len,
+            neg_sample_per_pos=args.neg_sample_per_pos, input_type=args.input_type, max_contig_num=args.max_seq_num,
+            seed=args.seed, min_contig_len=args.min_contig_len, windows_per_half=args.windows_per_half,
+        )
+    elif args.architecture in WINDOW_ARCHITECTURES:
         # These encoders read a window as a sequence of tokens, so the contigs are cut into windows of one length
         # instead of being counted into one k-mer profile each
         training_dataset = WindowDataset(
@@ -1394,6 +1444,7 @@ if __name__ == "__main__":
     if args.architecture in WINDOW_ARCHITECTURES:
         # The evaluation cuts a contig into windows of this length and averages their embeddings
         training_settings['window_len'] = args.window_len
+        training_settings['pairing'] = args.pairing
 
     # Define the arguments for the main worker function
     arguments = (
