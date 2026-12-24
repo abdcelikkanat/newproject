@@ -19,9 +19,10 @@
 # the training. Prefer them to chaining the stages: a queue full of jobs waiting on each other for hours is a nuisance
 # to the other people on the cluster, and every stage here can be submitted once the one before it has finished.
 #
-# MEMORY: this cluster caps the memory of all of a user's running jobs together (QOSMaxMemoryPerUser, 64G at the time
-# of writing), so the evaluation runs ARRAY_CONCURRENCY tasks at a time and every job stays under it. Raising
-# MEM_PER_JOB above the cap has the jobs refused at submission rather than queued.
+# MEMORY: the evaluation of a sample the size of ZymoFecal peaks near 100 GB, almost all of it in the coverage step,
+# so MEM_PER_JOB has to stay well above that: a task given 55G was killed after an hour with 57.6 GB resident, having
+# reached the coverage step and no further. The normal QOS limits a user to cpu=864 and no memory at all, so there is
+# no aggregate cap to stay under; ARRAY_CONCURRENCY only keeps the queue short for the other people on the cluster.
 #
 # The first epoch is evaluated on its own, before the others, because it is the one that computes the coverage values
 # and the marker genes into OUTPUT_ROOT/<sample>/shared: those read the contigs and the bam file but not the model, so
@@ -45,23 +46,21 @@ NEG_PER_POS=${NEG_PER_POS:-200}
 WINDOW_LEN=${WINDOW_LEN:-512}
 PROCESSES_NUM=${PROCESSES_NUM:-16}
 PARTITION=${PARTITION:-zen3}
-MEM_PER_JOB=${MEM_PER_JOB:-30G}
+MEM_PER_JOB=${MEM_PER_JOB:-120G}
 TRAIN_MEM=${TRAIN_MEM:-60G}
-FIRST_MEM=${FIRST_MEM:-55G}
-ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-2}
+FIRST_MEM=${FIRST_MEM:-120G}
+ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-1}
 SKIP_TRAINING=${SKIP_TRAINING:-0}
 # Submit the training alone, leaving the evaluation to be submitted when the checkpoints are there. The training
-# depends on nothing, so it needs no dependency: where the memory cap leaves no room for it, Slurm holds it pending
-# with QOSMaxMemoryPerUser and starts it when the room is there.
+# reads a FASTA and writes checkpoints, so it depends on nothing and belongs in a job of its own.
 SKIP_EVALUATION=${SKIP_EVALUATION:-0}
 # The coverage values and the marker genes are read off the contigs and the bam file, never off the model, so the runs
 # of different architectures over one sample can share them: point SHARED_ROOT at the directory holding them, for
 # instance SHARED_ROOT=sh/outputs_spectral to have a Fourier run read back what the spectral run computed. By default
 # each output root keeps its own copy. evaluate.py refuses to read back artefacts computed from anything else.
 SHARED_ROOT=${SHARED_ROOT:-}
-# A job id to wait for before the training starts. The cluster caps the memory of all of a user's running jobs
-# together, so a run submitted while another is going would otherwise compete with it for the cap rather than queue
-# behind it: DEPENDENCY=<jobid> has this one start once that job has left the queue.
+# A job id to wait for before the training starts, for the rare case where one run really must follow another.
+# Leave it empty: chaining jobs fills the queue for everybody else, and nothing here needs it.
 DEPENDENCY=${DEPENDENCY:-}
 TRAIN_TIME=${TRAIN_TIME:-1-00:00:00}
 EVAL_TIME=${EVAL_TIME:-12:00:00}
