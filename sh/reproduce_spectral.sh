@@ -65,7 +65,9 @@ SHARED_ROOT=${SHARED_ROOT:-}
 # A job id to wait for before the training starts, for the rare case where one run really must follow another.
 # Leave it empty: chaining jobs fills the queue for everybody else, and nothing here needs it.
 DEPENDENCY=${DEPENDENCY:-}
-TRAIN_TIME=${TRAIN_TIME:-1-00:00:00}
+# The Fourier encoder takes about 32 min an epoch against the spectral encoder's 3.7, so 50 epochs need some
+# 27 hours: a one-day limit killed a run at about epoch 41. The partitions allow 14 days.
+TRAIN_TIME=${TRAIN_TIME:-3-00:00:00}
 EVAL_TIME=${EVAL_TIME:-12:00:00}
 PYTHON_ENV_DIR=${PYTHON_ENV_DIR:-$HOME/.conda/envs/newrepo}
 CHECKM2_ENV_DIR=${CHECKM2_ENV_DIR:-$HOME/.conda/envs/checkm2_v1.1.0}

@@ -37,7 +37,8 @@ echo "+ $(date) Training ($output_dir/model.pt)"
 # --architecture spectral turns on --pairing half and --in_batch_negatives: the positive pair is the two halves of a
 # contig, each read through its windows, and the negative pairs are built out of the embeddings of the batch, so
 # --neg_sample_per_pos costs rows in the loss rather than fragments to encode. It is capped at --batch_size minus one.
-"$python_env_dir/bin/python" -m src.model \
+# -u so the per-epoch loss reaches the log while the job runs: block-buffered, a cancelled job loses it all
+"$python_env_dir/bin/python" -u -m src.model \
     --input "$contigs" \
     --output "$output_dir/model.pt" \
     --architecture "$architecture" \
