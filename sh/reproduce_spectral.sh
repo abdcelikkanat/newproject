@@ -52,6 +52,10 @@ SKIP_TRAINING=${SKIP_TRAINING:-0}
 # instance SHARED_ROOT=sh/outputs_spectral to have a Fourier run read back what the spectral run computed. By default
 # each output root keeps its own copy. evaluate.py refuses to read back artefacts computed from anything else.
 SHARED_ROOT=${SHARED_ROOT:-}
+# A job id to wait for before the training starts. The cluster caps the memory of all of a user's running jobs
+# together, so a run submitted while another is going would otherwise compete with it for the cap rather than queue
+# behind it: DEPENDENCY=<jobid> has this one start once that job has left the queue.
+DEPENDENCY=${DEPENDENCY:-}
 TRAIN_TIME=${TRAIN_TIME:-1-00:00:00}
 EVAL_TIME=${EVAL_TIME:-12:00:00}
 PYTHON_ENV_DIR=${PYTHON_ENV_DIR:-$HOME/.conda/envs/newrepo}
@@ -125,6 +129,9 @@ for sample in "${SAMPLES[@]}"; do
         echo "${rest_cmd[*]} (--dependency=afterok:<first epoch>)"
     else
         mkdir -p "$output_dir"
+        if [ -n "$DEPENDENCY" ]; then
+            train_cmd=("${train_cmd[@]:0:1}" --dependency=afterany:"$DEPENDENCY" "${train_cmd[@]:1}")
+        fi
         if [ "$SKIP_TRAINING" = 1 ]; then
             first_job=$("${first_cmd[@]}")
             echo "$sample: epoch ${SAVE_EVERY} job $first_job (training skipped)"
