@@ -6,6 +6,7 @@
 #
 # Run it on the login node from anywhere; the jobs run from the repo root:
 #     bash sh/reproduce_spectral.sh                       # the samples below
+#     SKIP_EVALUATION=1 bash sh/reproduce_spectral.sh      # the training alone
 #     ARCHITECTURE=fourier bash sh/reproduce_spectral.sh  # the Fourier encoder instead, into sh/outputs_fourier
 #     bash sh/reproduce_spectral.sh ZymoFecal             # only this sample
 #     DRY_RUN=1 bash sh/reproduce_spectral.sh             # print the jobs without submitting them
@@ -14,7 +15,9 @@
 # negative pairs per positive), so that the bin quality is comparable with sh/outputs/<sample>/checkm2. Each of them
 # can be overridden as an environment variable.
 #
-# SKIP_TRAINING=1 submits only the evaluation, for checkpoints that are already on disk.
+# SKIP_TRAINING=1 submits only the evaluation, for checkpoints that are already on disk, and SKIP_EVALUATION=1 only
+# the training. Prefer them to chaining the stages: a queue full of jobs waiting on each other for hours is a nuisance
+# to the other people on the cluster, and every stage here can be submitted once the one before it has finished.
 #
 # MEMORY: this cluster caps the memory of all of a user's running jobs together (QOSMaxMemoryPerUser, 64G at the time
 # of writing), so the evaluation runs ARRAY_CONCURRENCY tasks at a time and every job stays under it. Raising
@@ -47,6 +50,10 @@ TRAIN_MEM=${TRAIN_MEM:-60G}
 FIRST_MEM=${FIRST_MEM:-55G}
 ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-2}
 SKIP_TRAINING=${SKIP_TRAINING:-0}
+# Submit the training alone, leaving the evaluation to be submitted when the checkpoints are there. The training
+# depends on nothing, so it needs no dependency: where the memory cap leaves no room for it, Slurm holds it pending
+# with QOSMaxMemoryPerUser and starts it when the room is there.
+SKIP_EVALUATION=${SKIP_EVALUATION:-0}
 # The coverage values and the marker genes are read off the contigs and the bam file, never off the model, so the runs
 # of different architectures over one sample can share them: point SHARED_ROOT at the directory holding them, for
 # instance SHARED_ROOT=sh/outputs_spectral to have a Fourier run read back what the spectral run computed. By default
@@ -125,8 +132,14 @@ for sample in "${SAMPLES[@]}"; do
 
     if [ "$DRY_RUN" = 1 ]; then
         [ "$SKIP_TRAINING" = 1 ] || echo "${train_cmd[*]}"
-        echo "${first_cmd[*]}"
-        echo "${rest_cmd[*]} (--dependency=afterok:<first epoch>)"
+        if [ "$SKIP_EVALUATION" != 1 ]; then
+            echo "${first_cmd[*]}"
+            echo "${rest_cmd[*]} (--dependency=afterok:<first epoch>)"
+        fi
+    elif [ "$SKIP_EVALUATION" = 1 ]; then
+        mkdir -p "$output_dir"
+        train_job=$("${train_cmd[@]}")
+        echo "$sample: training job $train_job (evaluation not submitted)"
     else
         mkdir -p "$output_dir"
         if [ -n "$DEPENDENCY" ]; then
