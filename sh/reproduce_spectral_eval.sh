@@ -39,12 +39,17 @@ mkdir -p "$epoch_dir"
 export PATH="$python_env_dir/bin:$PATH"
 export OMP_NUM_THREADS=$processes_num MKL_NUM_THREADS=$processes_num
 
+# The coverage values and the marker genes are the same for every epoch of this sample, so they are kept in one
+# directory beside the epochs and computed by whichever task runs first. Two tasks that both found it empty would
+# compute and write them at the same time, so the submitter runs one task alone before the rest.
 echo "+ $(date) Binning epoch $epoch ($epoch_dir/eval)"
 "$python_env_dir/bin/python" -m evaluation.evaluate \
     --model_path "$checkpoint" \
     --contig_file_path "$contigs" \
     --bam_file_path "$bam" \
     --output_dir "$epoch_dir/eval" \
+    --shared_dir "$output_dir/shared" \
+    --num_process "$processes_num" \
     --min_contig_len "$min_contig_len"
 
 echo "+ $(date) CheckM2 epoch $epoch ($epoch_dir/checkm2)"

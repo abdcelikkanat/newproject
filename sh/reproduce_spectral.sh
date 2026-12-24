@@ -13,9 +13,17 @@
 # negative pairs per positive), so that the bin quality is comparable with sh/outputs/<sample>/checkm2. Each of them
 # can be overridden as an environment variable.
 #
+# SKIP_TRAINING=1 submits only the evaluation, for checkpoints that are already on disk.
+#
 # MEMORY: this cluster caps the memory of all of a user's running jobs together (QOSMaxMemoryPerUser, 64G at the time
-# of writing), so the evaluation array runs ARRAY_CONCURRENCY task at a time and every job stays under it. Raising
+# of writing), so the evaluation runs ARRAY_CONCURRENCY tasks at a time and every job stays under it. Raising
 # MEM_PER_JOB above the cap has the jobs refused at submission rather than queued.
+#
+# The first epoch is evaluated on its own, before the others, because it is the one that computes the coverage values
+# and the marker genes into OUTPUT_ROOT/<sample>/shared: those read the contigs and the bam file but not the model, so
+# the rest of the epochs read them back instead of spending about three hours each computing them again. Two tasks
+# that both started before they were there would compute and write them at the same time, which is why the first one
+# does not run beside the others. It is given FIRST_MEM, the others MEM_PER_JOB.
 
 set -eu
 
@@ -30,8 +38,10 @@ NEG_PER_POS=${NEG_PER_POS:-200}
 WINDOW_LEN=${WINDOW_LEN:-512}
 PROCESSES_NUM=${PROCESSES_NUM:-16}
 PARTITION=${PARTITION:-zen3}
-MEM_PER_JOB=${MEM_PER_JOB:-60G}
-ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-1}
+MEM_PER_JOB=${MEM_PER_JOB:-30G}
+FIRST_MEM=${FIRST_MEM:-55G}
+ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-2}
+SKIP_TRAINING=${SKIP_TRAINING:-0}
 TRAIN_TIME=${TRAIN_TIME:-1-00:00:00}
 EVAL_TIME=${EVAL_TIME:-12:00:00}
 PYTHON_ENV_DIR=${PYTHON_ENV_DIR:-$HOME/.conda/envs/newrepo}
@@ -77,21 +87,37 @@ for sample in "${SAMPLES[@]}"; do
         sh/reproduce_spectral_train.sh "$contigs" "$output_dir" "$MIN_CONTIG_LEN" "$EPOCHS" "$SAVE_EVERY"
         "$BATCH_SIZE" "$NEG_PER_POS" "$WINDOW_LEN" "$PYTHON_ENV_DIR")
 
-    # One task per checkpoint, the index being its epoch, run after the training and a few at a time
-    eval_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
-        --mem="$MEM_PER_JOB" --time="$EVAL_TIME" --job-name="SPECTRAL_EVAL_$sample"
-        --array="${SAVE_EVERY}-${EPOCHS}:${SAVE_EVERY}%${ARRAY_CONCURRENCY}"
-        --output="$output_dir/eval_%A_%a.out" --error="$output_dir/eval_%A_%a.err"
-        sh/reproduce_spectral_eval.sh "$contigs" "$bam" "$output_dir" "$MIN_CONTIG_LEN" "$PROCESSES_NUM"
+    eval_args=(sh/reproduce_spectral_eval.sh "$contigs" "$bam" "$output_dir" "$MIN_CONTIG_LEN" "$PROCESSES_NUM"
         "$PYTHON_ENV_DIR" "$CHECKM2_ENV_DIR:$CHECKM2_DB")
 
+    # The first epoch alone, computing the shared coverage values and marker genes
+    first_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
+        --mem="$FIRST_MEM" --time="$EVAL_TIME" --job-name="SPECTRAL_EVAL1_$sample"
+        --array="${SAVE_EVERY}-${SAVE_EVERY}"
+        --output="$output_dir/eval_%A_%a.out" --error="$output_dir/eval_%A_%a.err" "${eval_args[@]}")
+
+    # Then one task per remaining checkpoint, the index being its epoch, a few at a time
+    rest_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
+        --mem="$MEM_PER_JOB" --time="$EVAL_TIME" --job-name="SPECTRAL_EVAL_$sample"
+        --array="$((SAVE_EVERY * 2))-${EPOCHS}:${SAVE_EVERY}%${ARRAY_CONCURRENCY}"
+        --output="$output_dir/eval_%A_%a.out" --error="$output_dir/eval_%A_%a.err" "${eval_args[@]}")
+
     if [ "$DRY_RUN" = 1 ]; then
-        echo "${train_cmd[*]}"
-        echo "${eval_cmd[*]} (--dependency=afterok:<training job>)"
+        [ "$SKIP_TRAINING" = 1 ] || echo "${train_cmd[*]}"
+        echo "${first_cmd[*]}"
+        echo "${rest_cmd[*]} (--dependency=afterok:<first epoch>)"
     else
         mkdir -p "$output_dir"
-        train_job=$("${train_cmd[@]}")
-        eval_job=$("${eval_cmd[@]:0:1}" --dependency=afterok:"$train_job" "${eval_cmd[@]:1}")
-        echo "$sample: training job $train_job, evaluation array $eval_job (epochs ${SAVE_EVERY} to ${EPOCHS})"
+        if [ "$SKIP_TRAINING" = 1 ]; then
+            first_job=$("${first_cmd[@]}")
+            echo "$sample: epoch ${SAVE_EVERY} job $first_job (training skipped)"
+        else
+            train_job=$("${train_cmd[@]}")
+            first_job=$("${first_cmd[@]:0:1}" --dependency=afterok:"$train_job" "${first_cmd[@]:1}")
+            echo "$sample: training job $train_job, epoch ${SAVE_EVERY} job $first_job"
+        fi
+        rest_job=$("${rest_cmd[@]:0:1}" --dependency=afterok:"$first_job" "${rest_cmd[@]:1}")
+        echo "$sample: evaluation array $rest_job (epochs $((SAVE_EVERY * 2)) to ${EPOCHS}, "\
+             "${ARRAY_CONCURRENCY} at a time)"
     fi
 done
