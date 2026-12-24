@@ -54,6 +54,9 @@ SKIP_TRAINING=${SKIP_TRAINING:-0}
 # Submit the training alone, leaving the evaluation to be submitted when the checkpoints are there. The training
 # reads a FASTA and writes checkpoints, so it depends on nothing and belongs in a job of its own.
 SKIP_EVALUATION=${SKIP_EVALUATION:-0}
+# Submit the first epoch alone and leave the rest for later, which is the way to follow the epochs without a queue
+# full of waiting jobs: submit the next one yourself once this has finished and written the shared directory.
+SKIP_REST=${SKIP_REST:-0}
 # The coverage values and the marker genes are read off the contigs and the bam file, never off the model, so the runs
 # of different architectures over one sample can share them: point SHARED_ROOT at the directory holding them, for
 # instance SHARED_ROOT=sh/outputs_spectral to have a Fourier run read back what the spectral run computed. By default
@@ -133,7 +136,7 @@ for sample in "${SAMPLES[@]}"; do
         [ "$SKIP_TRAINING" = 1 ] || echo "${train_cmd[*]}"
         if [ "$SKIP_EVALUATION" != 1 ]; then
             echo "${first_cmd[*]}"
-            echo "${rest_cmd[*]} (--dependency=afterok:<first epoch>)"
+            [ "$SKIP_REST" = 1 ] || echo "${rest_cmd[*]} (--dependency=afterok:<first epoch>)"
         fi
     elif [ "$SKIP_EVALUATION" = 1 ]; then
         mkdir -p "$output_dir"
@@ -152,8 +155,12 @@ for sample in "${SAMPLES[@]}"; do
             first_job=$("${first_cmd[@]:0:1}" --dependency=afterok:"$train_job" "${first_cmd[@]:1}")
             echo "$sample: training job $train_job, epoch ${SAVE_EVERY} job $first_job"
         fi
-        rest_job=$("${rest_cmd[@]:0:1}" --dependency=afterok:"$first_job" "${rest_cmd[@]:1}")
-        echo "$sample: evaluation array $rest_job (epochs $((SAVE_EVERY * 2)) to ${EPOCHS}, "\
-             "${ARRAY_CONCURRENCY} at a time)"
+        if [ "$SKIP_REST" = 1 ]; then
+            echo "$sample: epochs $((SAVE_EVERY * 2)) to ${EPOCHS} not submitted (SKIP_REST)"
+        else
+            rest_job=$("${rest_cmd[@]:0:1}" --dependency=afterok:"$first_job" "${rest_cmd[@]:1}")
+            echo "$sample: evaluation array $rest_job (epochs $((SAVE_EVERY * 2)) to ${EPOCHS}, "\
+                 "${ARRAY_CONCURRENCY} at a time)"
+        fi
     fi
 done
