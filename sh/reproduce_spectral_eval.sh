@@ -9,8 +9,9 @@
 
 set -eu
 
-if [ $# -ne 7 ]; then
-    echo "Usage: $0 CONTIGS BAM OUTPUT_DIR MIN_CONTIG_LEN PROCESSES_NUM PYTHON_ENV_DIR CHECKM2_ENV_DIR:CHECKM2_DB" >&2
+if [ $# -ne 8 ]; then
+    echo "Usage: $0 CONTIGS BAM OUTPUT_DIR MIN_CONTIG_LEN PROCESSES_NUM PYTHON_ENV_DIR CHECKM2_ENV_DIR:CHECKM2_DB" \
+         "SHARED_DIR" >&2
     exit 1
 fi
 contigs=$1
@@ -21,6 +22,7 @@ processes_num=$5
 python_env_dir=$6
 checkm2_env_dir=${7%%:*}
 checkm2_db=${7#*:}
+shared_dir=$8
 
 # The array index is the epoch of the checkpoint to bin
 epoch=${SLURM_ARRAY_TASK_ID:?This script is submitted as a job array over the epochs}
@@ -39,8 +41,9 @@ mkdir -p "$epoch_dir"
 export PATH="$python_env_dir/bin:$PATH"
 export OMP_NUM_THREADS=$processes_num MKL_NUM_THREADS=$processes_num
 
-# The coverage values and the marker genes are the same for every epoch of this sample, so they are kept in one
-# directory beside the epochs and computed by whichever task runs first. Two tasks that both found it empty would
+# The coverage values and the marker genes are the same for every epoch of this sample, and for every architecture
+# trained on it, so they are kept in one directory and computed by whichever task runs first. evaluate.py refuses to
+# read them back unless the contigs, the bam file and the settings they were computed from are the same. Two tasks that both found it empty would
 # compute and write them at the same time, so the submitter runs one task alone before the rest.
 echo "+ $(date) Binning epoch $epoch ($epoch_dir/eval)"
 "$python_env_dir/bin/python" -m evaluation.evaluate \
@@ -48,7 +51,7 @@ echo "+ $(date) Binning epoch $epoch ($epoch_dir/eval)"
     --contig_file_path "$contigs" \
     --bam_file_path "$bam" \
     --output_dir "$epoch_dir/eval" \
-    --shared_dir "$output_dir/shared" \
+    --shared_dir "$shared_dir" \
     --num_process "$processes_num" \
     --min_contig_len "$min_contig_len"
 

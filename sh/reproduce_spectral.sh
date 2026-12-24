@@ -6,6 +6,7 @@
 #
 # Run it on the login node from anywhere; the jobs run from the repo root:
 #     bash sh/reproduce_spectral.sh                       # the samples below
+#     ARCHITECTURE=fourier bash sh/reproduce_spectral.sh  # the Fourier encoder instead, into sh/outputs_fourier
 #     bash sh/reproduce_spectral.sh ZymoFecal             # only this sample
 #     DRY_RUN=1 bash sh/reproduce_spectral.sh             # print the jobs without submitting them
 #
@@ -27,8 +28,11 @@
 
 set -eu
 
+ARCHITECTURE=${ARCHITECTURE:-spectral}
 DATA_DIR=${DATA_DIR:-/projects/dark_science/cs/samples}
-OUTPUT_ROOT=${OUTPUT_ROOT:-sh/outputs_spectral}
+OUTPUT_ROOT=${OUTPUT_ROOT:-sh/outputs_$ARCHITECTURE}
+# Read only by --architecture fourier: the bands the power spectrum is pooled into
+BAND_NUM=${BAND_NUM:-}
 MIN_CONTIG_LEN=${MIN_CONTIG_LEN:-3000}
 EPOCHS=${EPOCHS:-50}
 SAVE_EVERY=${SAVE_EVERY:-5}
@@ -42,6 +46,11 @@ MEM_PER_JOB=${MEM_PER_JOB:-30G}
 FIRST_MEM=${FIRST_MEM:-55G}
 ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-2}
 SKIP_TRAINING=${SKIP_TRAINING:-0}
+# The coverage values and the marker genes are read off the contigs and the bam file, never off the model, so the runs
+# of different architectures over one sample can share them: point SHARED_ROOT at the directory holding them, for
+# instance SHARED_ROOT=sh/outputs_spectral to have a Fourier run read back what the spectral run computed. By default
+# each output root keeps its own copy. evaluate.py refuses to read back artefacts computed from anything else.
+SHARED_ROOT=${SHARED_ROOT:-}
 TRAIN_TIME=${TRAIN_TIME:-1-00:00:00}
 EVAL_TIME=${EVAL_TIME:-12:00:00}
 PYTHON_ENV_DIR=${PYTHON_ENV_DIR:-$HOME/.conda/envs/newrepo}
@@ -82,23 +91,24 @@ for sample in "${SAMPLES[@]}"; do
     done
 
     train_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
-        --mem="$MEM_PER_JOB" --time="$TRAIN_TIME" --job-name="SPECTRAL_TRAIN_$sample"
+        --mem="$MEM_PER_JOB" --time="$TRAIN_TIME" --job-name="${ARCHITECTURE^^}_TRAIN_$sample"
         --output="$output_dir/train_%j.out" --error="$output_dir/train_%j.err"
         sh/reproduce_spectral_train.sh "$contigs" "$output_dir" "$MIN_CONTIG_LEN" "$EPOCHS" "$SAVE_EVERY"
-        "$BATCH_SIZE" "$NEG_PER_POS" "$WINDOW_LEN" "$PYTHON_ENV_DIR")
+        "$BATCH_SIZE" "$NEG_PER_POS" "$WINDOW_LEN" "$PYTHON_ENV_DIR" "$ARCHITECTURE" "$BAND_NUM")
 
     eval_args=(sh/reproduce_spectral_eval.sh "$contigs" "$bam" "$output_dir" "$MIN_CONTIG_LEN" "$PROCESSES_NUM"
-        "$PYTHON_ENV_DIR" "$CHECKM2_ENV_DIR:$CHECKM2_DB")
+        "$PYTHON_ENV_DIR" "$CHECKM2_ENV_DIR:$CHECKM2_DB"
+        "${SHARED_ROOT:+$SHARED_ROOT/$sample/shared}${SHARED_ROOT:-$output_dir/shared}")
 
     # The first epoch alone, computing the shared coverage values and marker genes
     first_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
-        --mem="$FIRST_MEM" --time="$EVAL_TIME" --job-name="SPECTRAL_EVAL1_$sample"
+        --mem="$FIRST_MEM" --time="$EVAL_TIME" --job-name="${ARCHITECTURE^^}_EVAL1_$sample"
         --array="${SAVE_EVERY}-${SAVE_EVERY}"
         --output="$output_dir/eval_%A_%a.out" --error="$output_dir/eval_%A_%a.err" "${eval_args[@]}")
 
     # Then one task per remaining checkpoint, the index being its epoch, a few at a time
     rest_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
-        --mem="$MEM_PER_JOB" --time="$EVAL_TIME" --job-name="SPECTRAL_EVAL_$sample"
+        --mem="$MEM_PER_JOB" --time="$EVAL_TIME" --job-name="${ARCHITECTURE^^}_EVAL_$sample"
         --array="$((SAVE_EVERY * 2))-${EPOCHS}:${SAVE_EVERY}%${ARRAY_CONCURRENCY}"
         --output="$output_dir/eval_%A_%a.out" --error="$output_dir/eval_%A_%a.err" "${eval_args[@]}")
 

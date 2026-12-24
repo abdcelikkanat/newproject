@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Train the spectral encoder on one sample, saving a checkpoint every 'save_every' epochs. Submitted by
+# Train the spectral or the Fourier encoder on one sample, saving a checkpoint every 'save_every' epochs. Both read
+# the k-mers of a window in their order and pool over the windows of a contig half, so they take the same arguments;
+# --band_num is read only by the Fourier one. Submitted by
 # sh/reproduce_spectral.sh from the repo root; see that script for the arguments, and
 # notes/attention_model.tex and the notes of the papers repository for the model.
 #
@@ -9,8 +11,9 @@
 
 set -eu
 
-if [ $# -ne 9 ]; then
-    echo "Usage: $0 CONTIGS OUTPUT_DIR MIN_CONTIG_LEN EPOCHS SAVE_EVERY BATCH_SIZE NEG_PER_POS WINDOW_LEN PYTHON_ENV_DIR" >&2
+if [ $# -ne 11 ]; then
+    echo "Usage: $0 CONTIGS OUTPUT_DIR MIN_CONTIG_LEN EPOCHS SAVE_EVERY BATCH_SIZE NEG_PER_POS WINDOW_LEN" \
+         "PYTHON_ENV_DIR ARCHITECTURE BAND_NUM" >&2
     exit 1
 fi
 contigs=$1
@@ -22,6 +25,8 @@ batch_size=$6
 neg_per_pos=$7
 window_len=$8
 python_env_dir=$9
+architecture=${10}
+band_num=${11}
 
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
 mkdir -p "$output_dir"
@@ -35,10 +40,11 @@ echo "+ $(date) Training ($output_dir/model.pt)"
 "$python_env_dir/bin/python" -m src.model \
     --input "$contigs" \
     --output "$output_dir/model.pt" \
-    --architecture spectral \
+    --architecture "$architecture" \
     --tokenizer_method uncanonical \
     --strategy mean_only \
     --window_len "$window_len" \
+    ${band_num:+--band_num "$band_num"} \
     --windows_per_half 32 \
     --d_model 128 \
     --out_dim 256 \
