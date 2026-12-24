@@ -43,6 +43,7 @@ WINDOW_LEN=${WINDOW_LEN:-512}
 PROCESSES_NUM=${PROCESSES_NUM:-16}
 PARTITION=${PARTITION:-zen3}
 MEM_PER_JOB=${MEM_PER_JOB:-30G}
+TRAIN_MEM=${TRAIN_MEM:-60G}
 FIRST_MEM=${FIRST_MEM:-55G}
 ARRAY_CONCURRENCY=${ARRAY_CONCURRENCY:-2}
 SKIP_TRAINING=${SKIP_TRAINING:-0}
@@ -91,14 +92,20 @@ for sample in "${SAMPLES[@]}"; do
     done
 
     train_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
-        --mem="$MEM_PER_JOB" --time="$TRAIN_TIME" --job-name="${ARCHITECTURE^^}_TRAIN_$sample"
+        --mem="$TRAIN_MEM" --time="$TRAIN_TIME" --job-name="${ARCHITECTURE^^}_TRAIN_$sample"
         --output="$output_dir/train_%j.out" --error="$output_dir/train_%j.err"
         sh/reproduce_spectral_train.sh "$contigs" "$output_dir" "$MIN_CONTIG_LEN" "$EPOCHS" "$SAVE_EVERY"
         "$BATCH_SIZE" "$NEG_PER_POS" "$WINDOW_LEN" "$PYTHON_ENV_DIR" "$ARCHITECTURE" "$BAND_NUM")
 
+    if [ -n "$SHARED_ROOT" ]; then
+        shared_dir="$SHARED_ROOT/$sample/shared"
+    else
+        shared_dir="$output_dir/shared"
+    fi
+
     eval_args=(sh/reproduce_spectral_eval.sh "$contigs" "$bam" "$output_dir" "$MIN_CONTIG_LEN" "$PROCESSES_NUM"
         "$PYTHON_ENV_DIR" "$CHECKM2_ENV_DIR:$CHECKM2_DB"
-        "${SHARED_ROOT:+$SHARED_ROOT/$sample/shared}${SHARED_ROOT:-$output_dir/shared}")
+        "$shared_dir")
 
     # The first epoch alone, computing the shared coverage values and marker genes
     first_cmd=(sbatch --parsable --partition="$PARTITION" --qos=normal --cpus-per-task="$PROCESSES_NUM"
