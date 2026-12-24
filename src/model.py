@@ -694,12 +694,293 @@ class SpectralModel(torch.nn.Module):
         ], path)
 
 
+def period_band_edges(token_num:int, band_num:int):
+    """
+    Assign the frequency bins of a real Fourier transform of 'token_num' tokens to 'band_num' bands, the first holding
+    the zero frequency alone and the rest covering the periods from two tokens up to the whole window, spaced
+    geometrically in the period.
+
+    A bin is a frequency of m / token_num cycles per token, i.e. a period of token_num / m tokens, so what a bin means
+    depends on the length of the window: pooling by the period rather than by the bin index is what lets the bands of
+    one model be read the same way whatever window it is given. The spacing is geometric in the period because the
+    periods of interest are short and close together, the three bases of a codon above all, while the long periods
+    carry little: a linear spacing would put most of its bands between a hundred bases and the window.
+
+    The zero frequency is kept apart because it is the k-mer profile: the Fourier coefficient at a frequency of zero is
+    the mean of the token embeddings, so with the k-mer tokens of this repository band 0 is the squared linear map of
+    the k-mer frequency vector that the multilayer perceptron reads.
+    Arguments:
+        token_num: Number of tokens of a window, whose transform has token_num // 2 + 1 bins
+        band_num: Number of bands, the first being the zero frequency
+    Returns:
+        The band of each bin, an array of shape (token_num // 2 + 1,) running from the long periods to the short, and
+        the number of bins of each band, none of them zero
+    """
+    assert band_num >= 2, f"The first band is the zero frequency, so band_num ({band_num}) must be at least two!"
+    bin_num = token_num // 2 + 1
+    assert band_num <= bin_num, (
+        f"A window of {token_num} tokens has {bin_num} frequency bins, which cannot fill {band_num} bands: lengthen "
+        f"the window or lower the number of bands."
+    )
+
+    # The periods of the bins above zero, from the whole window down to two tokens
+    bins = np.arange(1, bin_num)
+    periods = token_num / bins
+    # Where each bin falls between the longest period and the shortest, on a logarithmic scale and counted from the
+    # long end, so that a band is an interval of this position and band 1 holds the longest periods
+    log_min, log_max = np.log(periods.min()), np.log(periods.max())
+    position = (log_max - np.log(periods)) / max(log_max - log_min, 1e-12)
+
+    # The bins the bands start at. A band is a run of neighbouring bins, so the bands are an ordered partition and the
+    # cuts are where the geometric edges fall. The bins are evenly spaced in the frequency, so they thin out as the
+    # period grows and a band of the long periods can fall between two of them: each cut is therefore held far enough
+    # from both ends to leave every band, before it and after it, a bin of its own. The bands of the long periods are
+    # then one bin each and only the short periods are really spaced geometrically, which is where the spacing is
+    # wanted; no band is empty, and every band keeps its place in the order.
+    cuts = np.searchsorted(position, np.arange(band_num - 1) / (band_num - 1), side='left')
+    for band in range(band_num - 1):
+        lowest = band if band == 0 else max(band, cuts[band - 1] + 1)
+        cuts[band] = min(max(cuts[band], lowest), len(bins) - (band_num - 1 - band))
+
+    band_of_bin = np.concatenate([[0], 1 + np.searchsorted(cuts, np.arange(len(bins)), side='right') - 1])
+
+    return band_of_bin, np.bincount(band_of_bin, minlength=band_num)
+
+
+class FourierEncoder(torch.nn.Module):
+    def __init__(
+            self, vocab_size:int, out_dim:int, max_positions:int, d_model:int, num_layers:int, hidden_dim:int,
+            activation:str, band_num:int, unk_token_id:int,
+    ):
+        """
+        The encoder of FourierModel, whose arguments are documented on
+        """
+        super(FourierEncoder, self).__init__()
+
+        assert activation in ACTIVATIONS, f"Unknown activation: {activation} (choose from {list(ACTIVATIONS)})"
+
+        self.__unk_token_id = unk_token_id
+        self.__band_num = band_num
+        self.__d_model = d_model
+
+        self.embedding = torch.nn.Embedding(vocab_size, d_model)
+
+        # The matrix that pools the power of the bins into the bands, each row averaging the bins of one band. It is
+        # held as a matrix rather than a scatter so that the pooling is one matrix product, and as a buffer so that it
+        # is saved and moved with the model.
+        band_of_bin, counts = period_band_edges(token_num=max_positions, band_num=band_num)
+        pooling = torch.zeros(band_num, len(band_of_bin), dtype=torch.float)
+        pooling[torch.from_numpy(band_of_bin), torch.arange(len(band_of_bin))] = 1.
+        pooling = pooling / torch.from_numpy(counts).to(torch.float).clamp(min=1).unsqueeze(1)
+        self.register_buffer('pooling', pooling)
+
+        # The head reads the pooled power of every band and channel. With no hidden layer it is affine, and an affine
+        # head commutes with the average over the windows of a fragment, so embedding the windows and averaging gives
+        # exactly the fragment embedding; a hidden layer breaks that, and the windows then have to be passed together.
+        layers, in_dim = [], band_num * d_model
+        for _ in range(num_layers):
+            layers += [
+                torch.nn.Linear(in_dim, hidden_dim, dtype=torch.float),
+                torch.nn.BatchNorm1d(hidden_dim, dtype=torch.float),
+                ACTIVATIONS[activation](),
+                torch.nn.Dropout(0.2),
+            ]
+            in_dim = hidden_dim
+        layers.append(torch.nn.Linear(in_dim, out_dim, dtype=torch.float))
+        self.out = torch.nn.Sequential(*layers)
+
+    def band_power(self, tokens: torch.Tensor):
+        """
+        The pooled Fourier power spectrum of a batch of windows, i.e. H of the notes, flattened over the bands and the
+        channels.
+
+        The tokens are embedded into a multivariate signal, one channel per coordinate of the embedding, transformed
+        along the window independently per channel, and the squared magnitude of each bin is averaged into its band.
+        The power spectrum is the Fourier transform of the autocorrelation of the signal, so band b reports how
+        strongly channel j repeats itself at the periods of that band, and it does not change when the window is
+        shifted: a contig begins wherever the assembler cut it.
+        Arguments:
+            tokens: The token ids of a batch of windows, a tensor of shape B x L
+        Returns:
+            The pooled power, a tensor of shape B x (band_num * d_model)
+        """
+        # A k-mer holding a non-standard nucleotide carries nothing, so it is given the zero vector, which adds nothing
+        # to the transform while every other token keeps its own position: dropping one from the sequence instead would
+        # shift all of the offsets after it and move the bands. The power is divided by the number of tokens that are
+        # really there rather than by the length of the window, so that a padded window reports the same power as the
+        # sequence it holds; a window of nothing but padding reports zero.
+        known = (tokens != self.__unk_token_id)
+        x = self.embedding(tokens) * known.unsqueeze(-1).to(torch.float)
+
+        # The discrete Fourier transform along the window, per channel, and its power
+        spectrum = torch.fft.rfft(x, dim=1)
+        power = spectrum.real ** 2 + spectrum.imag ** 2
+        power = power / known.sum(dim=1).clamp(min=1).to(power.dtype).unsqueeze(-1).unsqueeze(-1)
+
+        # Average the power of the bins of each band, and flatten the bands and the channels for the head
+        pooled = torch.matmul(self.pooling, power)
+
+        return pooled.reshape(pooled.shape[0], self.__band_num * self.__d_model)
+
+    def forward(self, tokens: torch.Tensor):
+        """
+        Arguments:
+            tokens: The token ids of a batch of windows (B x L), or of the windows of a batch of fragments
+                (B x J x L), whose pooled power is averaged over the J windows before the head
+        Returns:
+            One embedding per window or per fragment, a tensor of shape B x out_dim
+        """
+        if tokens.dim() == 3:
+            batch_num, window_num, token_num = tokens.shape
+            power = self.band_power(tokens.reshape(batch_num * window_num, token_num))
+            power = power.reshape(batch_num, window_num, -1)
+
+            # A slot that a fragment does not fill is a window of nothing but UNK (HalfDataset pads the halves of a
+            # batch to one width), which carries nothing and is left out of the average. A fragment whose windows are
+            # all of that kind keeps its first one, so that the average is not divided by zero. Averaging the power of
+            # the windows of a fragment is Welch's estimate of the power spectrum of the fragment.
+            used = (tokens != self.__unk_token_id).any(dim=-1)
+            empty = ~used.any(dim=1)
+            if bool(empty.any()):
+                used = used.clone()
+                used[empty, 0] = True
+            weight = used.unsqueeze(-1).to(power.dtype)
+            power = (power * weight).sum(dim=1) / weight.sum(dim=1)
+        else:
+            power = self.band_power(tokens)
+
+        return self.out(power)
+
+
+class FourierModel(torch.nn.Module):
+    def __init__(
+            self, vocab_size:int, max_positions:int, out_dim:int=256, seed:int=0, num_layers:int=0, d_model:int=128,
+            hidden_dim:int=512, activation:str="gelu", band_num:int=32, unk_token_id:int=None,
+        ):
+        """
+        The k-mers of a window as a learnable multivariate discrete signal, read through its Fourier power spectrum:
+        the token embeddings are transformed along the window, one channel per coordinate, and the squared magnitudes
+        are pooled into bands of the period and read by a head (see the notes of the papers repository).
+
+        This is SpectralModel with the whole transform in place of a few rotary bands: SpectralModel averages the
+        rotated token embeddings, which is the Fourier coefficient at one frequency per band, while this model takes
+        every frequency and pools the power into bands. With a frequency of zero, band 0, the coefficient is the mean
+        of the token embeddings, i.e. the linear map of the k-mer profile the multilayer perceptron reads, so this
+        model too extends the k-mer profile model by the order of the k-mers.
+
+        The power discards the phase, which buys more than the shift invariance it is taken for: the power spectrum is
+        the transform of the autocorrelation, so the model reads the embedded sequence only through the k-mer pairs at
+        each separation, and two windows with the same pair statistics, a window and its reverse among them, are given
+        the same embedding. Whether that costs anything is what the runs are to tell; with k-mer tokens of k bases the
+        pairs are of k-mers, so the k-mer profile is still there in band 0, which is not so with single nucleotides
+        (--k 1), where no band recovers a profile longer than one base.
+
+        Only the mean encoder is built, as for SpectralModel, so 'forward' returns a tuple of one tensor and the
+        training needs --strategy mean_only.
+        Arguments:
+            vocab_size: Number of token ids, i.e. 4^k + 1 with the UNK token
+            max_positions: Number of tokens of a window, i.e. window_len - k + 1
+            out_dim: Size of the embedding
+            seed: Seed of the initialization
+            num_layers: Hidden layers of the head over the pooled power (0: an affine head, which commutes with the
+                average over the windows of a fragment)
+            d_model: Size of the token embeddings, i.e. the channels of the signal
+            hidden_dim: Size of the hidden layers of the head, used only if num_layers > 0
+            activation: Activation of the hidden layers of the head
+            band_num: Number of frequency bands the power is pooled into, the first being the zero frequency. The
+                bands must be narrow enough to resolve the codon period: over a window of 512 bases a periodic
+                sequence stands out from the same tokens shuffled by 1.9x with 8 bands, 4.5x with 16, 7.4x with 32 and
+                17.7x with 64, the band around three bases covering 2.00-4.39, 2.91-4.17, 2.88-3.42 and 2.86-3.10
+                tokens; 32 is the default as the first that holds the band near three
+            unk_token_id: The token of the k-mers holding a non-standard nucleotide (None: the last one)
+        """
+        super(FourierModel, self).__init__()
+
+        self.__vocab_size = vocab_size
+        self.__max_positions = max_positions
+        self.__out_dim = out_dim
+        self.__seed = seed
+        self.__num_layers = num_layers
+        self.__d_model = d_model
+        self.__hidden_dim = hidden_dim
+        self.__activation = activation
+        self.__band_num = band_num
+        self.__unk_token_id = vocab_size - 1 if unk_token_id is None else unk_token_id
+
+        set_seed(self.__seed)
+
+        # The encoder is named 'mean_encoder' as in Model, so that the training loop finds it
+        self.mean_encoder = FourierEncoder(
+            vocab_size=vocab_size, out_dim=out_dim, max_positions=max_positions, d_model=d_model,
+            num_layers=num_layers, hidden_dim=hidden_dim, activation=activation, band_num=band_num,
+            unk_token_id=self.__unk_token_id,
+        )
+
+    def forward(self, input: torch.Tensor):
+        """
+        Forward pass
+        Arguments:
+            input: The token ids of a batch of windows (B x L) or of fragments (B x J x L)
+        Returns:
+            A tuple of one tensor, the embeddings
+        """
+        return (self.mean_encoder(input),)
+
+    def get_vocab_size(self):
+        return self.__vocab_size
+
+    def get_max_positions(self):
+        return self.__max_positions
+
+    def get_out_dim(self):
+        return self.__out_dim
+
+    def get_seed(self):
+        return self.__seed
+
+    def get_num_layers(self):
+        return self.__num_layers
+
+    def get_d_model(self):
+        return self.__d_model
+
+    def get_hidden_dim(self):
+        return self.__hidden_dim
+
+    def get_activation(self):
+        return self.__activation
+
+    def get_band_num(self):
+        return self.__band_num
+
+    def get_unk_token_id(self):
+        return self.__unk_token_id
+
+    def save(self, path:str, training_settings:dict=None):
+        """
+        Save the model as [kwargs, state_dict, training_settings], as Model.save does
+        """
+        torch.save([
+            {'vocab_size': self.get_vocab_size(), 'max_positions': self.get_max_positions(),
+             'out_dim': self.get_out_dim(), 'seed': self.get_seed(), 'num_layers': self.get_num_layers(),
+             'd_model': self.get_d_model(), 'hidden_dim': self.get_hidden_dim(),
+             'activation': self.get_activation(), 'band_num': self.get_band_num(),
+             'unk_token_id': self.get_unk_token_id()},
+            self.state_dict(),
+            {**(training_settings or {}), 'architecture': 'fourier'},
+        ], path)
+
+
 # The architectures a saved model can hold. The models saved before this fall back to 'mlp', the only one there was.
-ARCHITECTURES = {'mlp': Model, 'attention': AttentionModel, 'spectral': SpectralModel}
+ARCHITECTURES = {'mlp': Model, 'attention': AttentionModel, 'spectral': SpectralModel, 'fourier': FourierModel}
 
 # The architectures that read a window as a sequence of tokens, so that the contigs are cut into windows for training
 # and for binning instead of being counted into one k-mer profile each
-WINDOW_ARCHITECTURES = ('attention', 'spectral')
+WINDOW_ARCHITECTURES = ('attention', 'spectral', 'fourier')
+
+# The architectures whose positive pair can be the two halves of a contig, each read through windows of it, rather than
+# two single windows: those that pool over the windows of a fragment
+HALF_ARCHITECTURES = ('spectral', 'fourier')
 
 
 def embed_sequence_windows(model, tokenizer: KmerTokenizer, seq: str, window_len: int, device=None):
@@ -1108,7 +1389,7 @@ def train(
 
 def build_model(architecture:str, training_dataset, out_dim:int, seed:int, num_layers:int, hidden_dim:int,
                 activation:str, d_model:int, num_heads:int, ffn_mult:int, dropout:float, rope_f_max:float,
-                rope_base:float):
+                rope_base:float, band_num:int = 32):
     """
     Build the model the architecture asks for, over the features or the windows of the dataset
     """
@@ -1128,6 +1409,14 @@ def build_model(architecture:str, training_dataset, out_dim:int, seed:int, num_l
             unk_token_id=training_dataset.get_vocab_size() - 1,
         )
 
+    if architecture == 'fourier':
+        return FourierModel(
+            vocab_size=training_dataset.get_vocab_size(), max_positions=training_dataset.get_token_num(),
+            out_dim=out_dim, seed=seed, num_layers=num_layers, d_model=d_model, hidden_dim=hidden_dim,
+            activation=activation, band_num=band_num,
+            unk_token_id=training_dataset.get_vocab_size() - 1,
+        )
+
     return Model(
         input_dim=training_dataset.get_input_feature_dim(), out_dim=out_dim, seed=seed, num_layers=num_layers,
         hidden_dim=hidden_dim, activation=activation,
@@ -1140,7 +1429,7 @@ def main_worker(
         save_every: int, log_dir:str, seed: int, num_layers: int = 1, hidden_dim: int = 512,
         activation: str = "sigmoid", lr_decay: float = 1.0, drop_last_batch: bool = False, training_settings: dict = None,
         architecture: str = "mlp", d_model: int = 128, num_heads: int = 4, ffn_mult: int = 2, dropout: float = 0.2,
-        rope_f_max: float = ROPE_F_MAX_CODON, rope_base: float = 0., in_batch_neg: int = 0,
+        rope_f_max: float = ROPE_F_MAX_CODON, rope_base: float = 0., in_batch_neg: int = 0, band_num: int = 32,
 ):
     ### Initialize the device
     if distributed:
@@ -1167,7 +1456,7 @@ def main_worker(
     model = build_model(
         architecture=architecture, training_dataset=training_dataset, out_dim=out_dim, seed=seed,
         num_layers=num_layers, hidden_dim=hidden_dim, activation=activation, d_model=d_model, num_heads=num_heads,
-        ffn_mult=ffn_mult, dropout=dropout, rope_f_max=rope_f_max, rope_base=rope_base,
+        ffn_mult=ffn_mult, dropout=dropout, rope_f_max=rope_f_max, rope_base=rope_base, band_num=band_num,
     )
     if checkpoint != "":
         print(f"+ Loading the model from the checkpoint: {checkpoint}")
@@ -1296,8 +1585,10 @@ if __name__ == "__main__":
              "(a transformer over the k-mers of a window, numbered with stride 1 and kept in their order) or "
              "'spectral' (the same rotary embeddings without the attention: the token embeddings are rotated by "
              "their positions and averaged, which is their Fourier transform at the band frequencies, and the band "
-             "magnitudes are read by a head; O(L) in the window instead of O(L^2)). 'attention' and 'spectral' need "
-             "--tokenizer_method uncanonical and --strategy mean_only"
+             "magnitudes are read by a head; O(L) in the window instead of O(L^2)) or 'fourier' (the whole Fourier "
+             "transform instead of a few rotary bands: the token embeddings are a multivariate signal along the "
+             "window, one channel each, and the power of every frequency is pooled into bands of the period and read "
+             "by a head). The three window architectures need --tokenizer_method uncanonical and --strategy mean_only"
     )
     parser.add_argument(
         '--window_len', type=int, default=512,
@@ -1327,6 +1618,14 @@ if __name__ == "__main__":
     parser.add_argument(
         '--d_model', type=int, default=128,
         help='--architecture attention or spectral: size of the token embeddings (spectral holds d_model / 2 bands)'
+    )
+    parser.add_argument(
+        '--band_num', type=int, default=32,
+        help="--architecture fourier: number of frequency bands the power spectrum is pooled into. Band 0 is the zero "
+             "frequency, i.e. the k-mer profile, and the rest cover the periods from two tokens up to the window, "
+             "spaced geometrically in the period so that the short periods, the codon above all, are resolved. Too "
+             "few bands average the codon period away with its neighbours: over a window of 512 bases the band around "
+             "three bases covers 2.00-4.39 tokens with 8 bands against 2.88-3.42 with 32"
     )
     parser.add_argument(
         '--num_heads', type=int, default=4,
@@ -1383,11 +1682,11 @@ if __name__ == "__main__":
     # for the multilayer perceptron, and the usual two blocks with a GELU feedforward for the attention encoder
     if args.num_layers is None:
         # The spectral head is affine by default, so that it commutes with the average over the windows of a contig
-        args.num_layers = {'attention': 2, 'spectral': 0}.get(args.architecture, 1)
+        args.num_layers = {'attention': 2, 'spectral': 0, 'fourier': 0}.get(args.architecture, 1)
     if args.activation is None:
         args.activation = 'sigmoid' if args.architecture == 'mlp' else 'gelu'
     if args.pairing is None:
-        args.pairing = 'half' if args.architecture == 'spectral' else 'window'
+        args.pairing = 'half' if args.architecture in HALF_ARCHITECTURES else 'window'
     assert args.pairing in ('window', 'half'), f"Unknown pairing: {args.pairing} (choose from 'window', 'half')"
     if args.in_batch_negatives is None:
         args.in_batch_negatives = 1 if args.pairing == 'half' else 0
@@ -1400,8 +1699,9 @@ if __name__ == "__main__":
     if args.pairing == 'half':
         # AttentionEncoder reads one window at a time, and self-attention over a whole half does not fit in memory,
         # which is what the spectral encoder was written for
-        assert args.architecture == 'spectral', (
-            f"--pairing half needs --architecture spectral, not {args.architecture}: only that encoder reads the "
+        assert args.architecture in HALF_ARCHITECTURES, (
+            f"--pairing half needs --architecture {' or '.join(HALF_ARCHITECTURES)}, not {args.architecture}: only "
+            f"those encoders read the "
             f"windows of a fragment together."
         )
     if args.architecture in WINDOW_ARCHITECTURES:
@@ -1484,6 +1784,31 @@ if __name__ == "__main__":
                  and args.windows_per_half > 0 else ""))
         print(f"\t- RoPE: highest band {args.rope_f_max:.4f} rad/token (period {2 * math.pi / args.rope_f_max:.2f} bp), "
               f"base {rope_base:.1f}")
+    elif args.architecture == 'fourier':
+        token_num = args.window_len - args.k + 1
+        band_of_bin, band_counts = period_band_edges(token_num=token_num, band_num=args.band_num)
+        head = (f"{args.num_layers} x {args.hidden_dim} ({args.activation})" if args.num_layers > 0
+                else "affine, which commutes with the average over the windows")
+        print(f"\t- Window length: {args.window_len} bases ({token_num} tokens, "
+              f"{token_num // 2 + 1} frequency bins)")
+        print(f"\t- Token embeddings: {args.d_model} channels of the signal")
+        print(f"\t- Bands: {args.band_num} ({args.band_num * args.d_model} pooled powers), band 0 the zero frequency "
+              f"i.e. the {args.k}-mer profile")
+        # The periods of the bands, so that it can be seen whether the codon period is resolved
+        periods = [token_num / bin_id for bin_id in range(1, token_num // 2 + 1)]
+        edges = [f"{min(p for p, b in zip(periods, band_of_bin[1:]) if b == band):.1f}"
+                 for band in range(1, args.band_num) if band_counts[band] > 0]
+        print(f"\t- Shortest period of each band: {', '.join(edges)} tokens")
+        print(f"\t- Head over the pooled power: {head}")
+        print(f"\t- Negative pairs: {'drawn inside the batch' if args.in_batch_negatives else 'encoded as pairs'}")
+        print(f"\t- Positive pair: {'the two halves of a contig' if args.pairing == 'half' else 'two windows'}"
+              + (f", each read through at most {args.windows_per_half} windows" if args.pairing == 'half'
+                 and args.windows_per_half > 0 else ""))
+        if args.k == 1:
+            print(f"\t- Warning: with --k 1 the tokens are single nucleotides, so the power spectrum reads the "
+                  f"sequence only through the nucleotide pairs at each separation and no band recovers a k-mer "
+                  f"profile longer than one base; the 4-mer composition the binning usually runs on is not "
+                  f"recoverable. Use --k 4 to keep it in band 0.")
     else:
         print(f"\t- Hidden layers: {args.num_layers} x {args.hidden_dim} ({args.activation})")
     if args.distributed:
@@ -1531,6 +1856,8 @@ if __name__ == "__main__":
         # The evaluation cuts a contig into windows of this length and averages their embeddings
         training_settings['window_len'] = args.window_len
         training_settings['pairing'] = args.pairing
+    if args.architecture == 'fourier':
+        training_settings['band_num'] = args.band_num
         training_settings['in_batch_negatives'] = bool(args.in_batch_negatives)
 
     # Define the arguments for the main worker function
@@ -1539,7 +1866,7 @@ if __name__ == "__main__":
         args.lr, args.epoch, args.batch_size, args.loss_name, args.loss_threshold, args.save_every,
         args.log_dir, args.seed, args.num_layers, args.hidden_dim, args.activation, args.lr_decay, bool(args.drop_last_batch),
         training_settings, args.architecture, args.d_model, args.num_heads, args.ffn_mult, args.dropout,
-        args.rope_f_max, args.rope_base, args.neg_sample_per_pos if args.in_batch_negatives else 0,
+        args.rope_f_max, args.rope_base, args.neg_sample_per_pos if args.in_batch_negatives else 0, args.band_num,
     )
     if args.distributed:
         torch.multiprocessing.spawn(main_worker, nprocs=world_size, join=True, args=arguments)
