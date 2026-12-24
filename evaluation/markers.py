@@ -12,6 +12,23 @@ _MERGED_MARKERS = {"TIGR00388": "TIGR00389", "TIGR00471": "TIGR00472", "TIGR0040
 NUM_SINGLE_COPY_MARKERS = 107
 
 
+def default_process_num():
+    """
+    How many processes to run when the caller asks for -1.
+
+    os.cpu_count() counts every core of the machine, which on a cluster node is far more than a job is given: the
+    nodes here hold 256 to 288 cores, so an ORF finder forking one process per core inside a 16 CPU allocation runs
+    hundreds of workers and is killed for using more memory than the job asked for. The allocation is read first, and
+    the cores this process is allowed on second, both of which Slurm sets.
+    """
+    allocated = os.environ.get('SLURM_CPUS_PER_TASK', '')
+    if allocated.isdigit() and int(allocated) > 0:
+        return int(allocated)
+    if hasattr(os, 'sched_getaffinity'):
+        return max(len(os.sched_getaffinity(0)), 1)
+    return os.cpu_count() or 1
+
+
 def run_prodigal(contigs: dict, output_faa_path: str, num_process: int = 1):
     """
     Predict the genes of the contigs with prodigal, running one process per chunk of the contigs
@@ -197,21 +214,31 @@ def parse_hmmsearch(domtblout_path: str, min_coverage: float = 0.4):
 
     return contig2markers
 
-def get_contig_markers(contigs: dict, output_dir: str, num_process: int = -1, orf_finder: str = "fast-naive"):
+def get_contig_markers(contigs: dict, output_dir: str, num_process: int = -1, orf_finder: str = "fast-naive",
+                       reuse: bool = False):
     """
     Find the single-copy marker genes on each contig
     Arguments:
         contigs: A dictionary mapping the contig names to their sequences
         output_dir: Output directory for the predicted protein sequences and the hmmsearch hits
-        num_process: Number of processes used by the ORF finder and hmmsearch
+        num_process: Number of processes used by the ORF finder and hmmsearch (-1: the CPUs the job was given)
         orf_finder: 'fast-naive' (SemiBin2's default) or 'prodigal'
+        reuse: Parse the genes and the hits already in 'output_dir' instead of finding them again
     Returns:
         A dictionary mapping the contig names to the set of marker genes found on them
     """
     if num_process == -1:
-        num_process = os.cpu_count()
+        num_process = default_process_num()
 
     faa_path, domtblout_path = os.path.join(output_dir, "genes.faa"), os.path.join(output_dir, "markers.domtblout")
+
+    # The marker genes are read off the contigs alone, so they are the same for every model and every epoch binned
+    # from one assembly: with 'reuse' the files of an earlier run are parsed again instead of being written anew. The
+    # caller is responsible for the two having been found on the same contigs, which evaluate.py checks with a
+    # manifest before it passes reuse.
+    if reuse and os.path.exists(faa_path) and os.path.exists(domtblout_path):
+        return parse_hmmsearch(domtblout_path=domtblout_path)
+
     if orf_finder == "fast-naive":
         run_naive_orf_finder(contigs=contigs, output_faa_path=faa_path, num_process=num_process)
     elif orf_finder == "prodigal":

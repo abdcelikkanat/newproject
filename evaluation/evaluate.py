@@ -1,4 +1,6 @@
 import os
+import json
+import hashlib
 import time
 import argparse
 import numpy as np
@@ -73,6 +75,50 @@ def load_model_and_tokenizer(args):
     return model, tokenizer, settings
 
 
+def check_shared_dir(shared_dir: str, contig_names: list, contig_lens, inputs: dict):
+    """
+    Record what the shared artefacts of a sample were computed from, or check that they still hold.
+
+    The coverage values and the marker genes in a shared directory are reused without being recomputed, so a
+    directory holding the artefacts of one sample must never be read for another, nor after the contigs kept have
+    changed: a stale cache would be read as if it were this run's own and the bins would be wrong without anything
+    failing. Everything the two steps depend on is therefore written beside them the first time and compared every
+    time after, and a mismatch stops the run instead of being worked around.
+    Arguments:
+        shared_dir: The directory holding coverage.npz, genes.faa and markers.domtblout
+        contig_names: The contigs kept, in FASTA order
+        contig_lens: Their lengths
+        inputs: The input paths and the settings the artefacts depend on
+    """
+    manifest_path = os.path.join(shared_dir, "manifest.json")
+    manifest = {
+        **inputs,
+        "contig_num": len(contig_names),
+        "total_bases": int(np.sum(contig_lens)),
+        # The names themselves, so that a different set of contigs of the same count and length is caught too
+        "contig_names_sha256": hashlib.sha256("\n".join(contig_names).encode()).hexdigest(),
+    }
+
+    if not os.path.exists(manifest_path):
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2, sort_keys=True)
+        return
+
+    with open(manifest_path) as f:
+        recorded = json.load(f)
+
+    differing = sorted(
+        key for key in set(manifest) | set(recorded) if manifest.get(key) != recorded.get(key)
+    )
+    if differing:
+        raise ValueError(
+            f"{shared_dir} holds the coverage values and marker genes of another run: "
+            + "; ".join(f"{key} is {manifest.get(key)!r} here but {recorded.get(key)!r} there" for key in differing)
+            + f". Give --shared_dir a directory of its own for this sample, or delete {shared_dir} to compute them "
+              f"again."
+        )
+
+
 def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, architecture='mlp', window_len=None):
     """
     SemiBin2's long read binning of the contigs of an assembly: embed the contigs, cluster them together with
@@ -104,6 +150,14 @@ def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, ar
     # If the output directory doesn't exist, create it
     os.makedirs(output_dir, exist_ok=True)
 
+    # The coverage values and the marker genes are read off the contigs and the bam file alone, never off the model,
+    # so they are the same for every epoch and every architecture binned from one sample: --shared_dir keeps them
+    # outside the output directory and computes them once. Reusing them is only safe while the inputs they were
+    # computed from are the same, which check_shared_dir verifies before anything is read back.
+    shared_dir = args.shared_dir
+    if shared_dir != "":
+        os.makedirs(shared_dir, exist_ok=True)
+
     # Get the contig names and embeddings
     print(f"+ Reading the input fasta file and getting the embeddings of contigs.")
     init_time = time.time()
@@ -133,6 +187,17 @@ def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, ar
 
     contig_embs = torch.cat(contig_embs, dim=0)
     contig_lens = np.asarray(contig_lens)
+    # Everything read back from the shared directory below must have been computed from these same contigs
+    if shared_dir != "":
+        check_shared_dir(
+            shared_dir=shared_dir, contig_names=contig_names, contig_lens=contig_lens,
+            inputs={
+                "bam_file": os.path.abspath(bam_file_path), "edge_len": edge_len,
+                "contig_file": os.path.abspath(contig_file_path), "min_contig_len": int(min_contig_len),
+                "orf_finder": args.orf_finder,
+            },
+        )
+
     # Construct a pandas data frame for the embeddings
     if distance == "mahalanobis":
         _columns = [f"{name}_dim_{d}" for name in ["mean", "cov"] for d in range(contig_embs.shape[1]//2)]
@@ -144,9 +209,25 @@ def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, ar
     # Get the coverage features, indexed by the contig name
     print(f"+ Reading the bam file to calculating coverage values.")
     init_time = time.time()
-    bam_contig_names, contig_depth_means, contig_depth_vars = compute_coverage(
-        bam_file_path=bam_file_path, edge_len=edge_len
-    )
+    coverage_path = os.path.join(shared_dir, "coverage.npz") if shared_dir != "" else ""
+    if coverage_path != "" and os.path.exists(coverage_path):
+        # What compute_coverage returned for this bam, saved by an earlier run over the same sample
+        cached = np.load(coverage_path, allow_pickle=False)
+        bam_contig_names = [name for name in cached["names"]]
+        contig_depth_means, contig_depth_vars = cached["means"], cached["vars"]
+        print(f"\t- Read from {coverage_path}, the bam file being the one it was computed from.")
+    else:
+        bam_contig_names, contig_depth_means, contig_depth_vars = compute_coverage(
+            bam_file_path=bam_file_path, edge_len=edge_len
+        )
+        if coverage_path != "":
+            # float64 as compute_coverage returned it, so that reading it back changes no digit
+            np.savez(
+                coverage_path, names=np.asarray(bam_contig_names, dtype=np.str_),
+                means=np.asarray(contig_depth_means, dtype=np.float64),
+                vars=np.asarray(contig_depth_vars, dtype=np.float64),
+            )
+            print(f"\t- Written to {coverage_path} for the other epochs of this sample.")
     # As SemiBin2, add 1e-5 to the coverage values, so that the contigs with zero coverage are binned as well
     # (SemiBin/generate_coverage.py), and clip them before the log (SemiBin/long_read_cluster.py)
     depth_df = pd.DataFrame(
@@ -227,7 +308,8 @@ def run_long_read_binning(args, model, tokenizer, kmer_pseudocount, distance, ar
     print(f"\t- Getting the single-copy marker genes.")
     init_time = time.time()
     contig2markers = markers.get_contig_markers(
-        contigs=contig_seqs, output_dir=output_dir, num_process=-1, orf_finder=args.orf_finder
+        contigs=contig_seqs, output_dir=shared_dir if shared_dir != "" else output_dir,
+        num_process=args.num_process, orf_finder=args.orf_finder, reuse=shared_dir != "",
     )
     contig_markers = [contig2markers.get(contig_name, set()) for contig_name in contig_names]
     print(f"\t\t- {sum(len(m) > 0 for m in contig_markers)} contigs have at least one marker gene")
@@ -341,6 +423,20 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         '--edge_len', type=int, default=75, help='Edge length to trim contigs while computing coverage'
+    )
+    parser.add_argument(
+        '--shared_dir', type=str, default="",
+        help="Directory for the results of the steps that read the contigs and the bam file but not the model: the "
+             "coverage values and the single-copy marker genes. They are the same for every epoch and every "
+             "architecture binned from one sample, so pointing the runs of one sample at one directory computes them "
+             "once instead of once per run, which is most of the time a run takes. A directory holds the artefacts of "
+             "one sample and one setting of --min_contig_len, --edge_len and --orf_finder, and the run stops rather "
+             "than read back anything computed from different inputs (default: compute them in --output_dir)"
+    )
+    parser.add_argument(
+        '--num_process', type=int, default=-1,
+        help="Processes for the ORF finder and hmmsearch (-1: the CPUs the job was given, which on a cluster node is "
+             "far fewer than its cores)"
     )
     parser.add_argument(
         '--dbscan_max_neighbors', type=int, default=200, help='Maximum number of neighbors to use for DBSCAN'
